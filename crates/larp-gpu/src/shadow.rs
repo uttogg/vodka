@@ -6380,27 +6380,81 @@ fn demote_eligible(s: &Shadow, idle_ms: u64, idle_frames: u64) -> Option<u64> {
     crate::host::long_ago(used, idle_ms, idle_frames).then_some(used)
 }
 
+/// Cross-pass resume cursor `(used, shadow_id)` for [`demote_cold`] so a
+/// persistently failing coldest candidate (e.g. a large buffer whose
+/// `CreateCommittedResource` fails under tight memory, or a raced entry)
+/// rotates behind cooler/newer candidates on the next pass instead of starving
+/// all subsequent cold-shadow reclamation when `max_buffers == 1`.
+static DEMOTE_CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Rotate a `(used, id)`-sorted slice so iteration resumes strictly after
+/// `cursor` (wrapping to index 0 once `cursor` passes the tail or is `None`).
+/// Ordering by `(used, id)` keeps forward progress past both persistently
+/// failing entries and successfully demoted entries that vanished from the list.
+fn rotate_demote_candidates<T>(
+    ranked: &mut [T],
+    cursor: Option<(u64, u64)>,
+    key: impl Fn(&T) -> (u64, u64),
+) {
+    let Some(last) = cursor else {
+        return;
+    };
+    let start = ranked.partition_point(|item| key(item) <= last);
+    if start < ranked.len() {
+        ranked.rotate_left(start);
+    }
+}
+
+/// Fast read-lock pre-check before spending a blocking `CreateCommittedResource`
+/// allocation: ensures `copy` is still registered in `BUFFERS` and eligible
+/// (not `taken` or `upload`), avoiding wasted allocations and attempt budget on
+/// unregistered/orphaned shadows whose `Arc::strong_count == 2` came from
+/// another holder. The swap path still re-verifies under `buffers_mut()`.
+fn is_demotable_table_entry(copy: &Arc<Shadow>, start: u64) -> bool {
+    let map = buffers();
+    map.range((start, 0)..=(start, usize::MAX))
+        .map(|(_, entry)| entry)
+        .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+        .is_some_and(|entry| !entry.taken && !entry.upload)
+}
+
 /// Demotes cold CPU-mirrored `CARDED` shadows back to system-RAM `Shared`
-/// copies while the card is past its target, freeing up to `budget_bytes`
-/// per call. Called under the submission lock before planning any new
-/// flight, as [`place_move`] is. A demoted copy re-syncs from title memory
-/// on its next ask, as a promoted one does, and is noted back with the
+/// copies while the card is past its target, freeing up to `budget_bytes` and
+/// at most `max_buffers` unpinned buffers per call. `deadline` is a soft
+/// wall-clock budget measured from entry and checked between candidates (the
+/// first eligible candidate is still attempted for forward progress, and an
+/// individual synchronous `CreateCommittedResource` or `BUFFERS.write()` lock
+/// cannot be preempted mid-call). A cross-pass `(used, id)` cursor rotates
+/// past the last attempted candidate so a failing head never starves later
+/// candidates across passes. Called under the submission lock before planning
+/// any new flight, as [`place_move`] is. A demoted copy re-syncs from title
+/// memory on its next ask, as a promoted one does, and is noted back with the
 /// spills so the mover promotes it again when the card has room and it is
-/// asked for. Only a copy held exclusively by `BUFFERS`, idle for the full
-/// window, with no pending/dirty/in-flight writes is demoted.
+/// asked for. Only an unpinned copy (`references(&s.buffer) == 1`) held
+/// exclusively by `BUFFERS`, idle for the full window, with no
+/// pending/dirty/in-flight writes is demoted so every blocking allocation
+/// frees VRAM immediately upon retirement.
 /// (Adapted from skuza-oss/vodka #975.)
-pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> u64 {
-    if budget_bytes == 0 {
+pub(crate) fn demote_cold(
+    budget_bytes: u64,
+    idle_ms: u64,
+    idle_frames: u64,
+    max_buffers: usize,
+    deadline: std::time::Duration,
+) -> u64 {
+    if budget_bytes == 0 || max_buffers == 0 {
         return 0;
     }
+    let began = std::time::Instant::now();
     let candidates: Vec<(u64, Arc<Shadow>)> = {
         let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         carded.retain(|weak| {
             let Some(s) = weak.upgrade() else { return false };
-            // `strong_count == 2` means only `BUFFERS` and this local `s` hold
-            // the shadow (no recording list, in-flight submission, or `MEMORY`
-            // directory entry), and automatically skips any duplicate Weak entry.
+            // `strong_count == 2` means only one external owner plus this local
+            // `s` hold the shadow (and skips any duplicate Weak entry). Actual
+            // `BUFFERS` ownership is verified by `is_demotable_table_entry`
+            // before allocation and again under `buffers_mut()`.
             if Arc::strong_count(&s) == 2
                 && let Some(used) = demote_eligible(&s, idle_ms, idle_frames)
             {
@@ -6411,11 +6465,27 @@ pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> 
         out
     };
     if candidates.is_empty() {
+        *DEMOTE_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return 0;
     }
-    // Sample physical RAM only when cold candidates exist so idle/under-target
-    // frames incur no OS query, and enforce the 16 MiB cap even when the
-    // opt-in `LARP_HOST_RAM_FLOOR_MB` gate is unset.
+    // Skip descriptor-pinned buffers (`references > 1`): demoting them pays for
+    // a blocking WDDM allocation + `BUFFERS.write()` + `stage::changed()` while
+    // descriptor slots still pin the old VRAM buffer.
+    let mut ranked: Vec<(u64, Arc<Shadow>)> = candidates
+        .into_iter()
+        .filter(|(_, s)| crate::host::references(&s.buffer) == 1)
+        .collect();
+    if ranked.is_empty() {
+        *DEMOTE_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return 0;
+    }
+    ranked.sort_by_key(|(used, s)| (*used, s.id));
+    let cursor = *DEMOTE_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    rotate_demote_candidates(&mut ranked, cursor, |(used, s)| (*used, s.id));
+
+    // Sample physical RAM only when unpinned cold candidates exist so idle /
+    // under-target frames incur no OS query, and enforce the 16 MiB cap even
+    // when the opt-in `LARP_HOST_RAM_FLOOR_MB` gate is unset.
     let budget_bytes = demote_budget(
         budget_bytes,
         crate::host::shadow_ram_ok(),
@@ -6424,17 +6494,15 @@ pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> 
     if budget_bytes == 0 {
         return 0;
     }
-    // Prefer unpinned buffers (`references == 1`, freeing VRAM immediately on
-    // retirement) before descriptor-pinned ones, coldest first within each group.
-    let mut ranked: Vec<(bool, u64, Arc<Shadow>)> = candidates
-        .into_iter()
-        .map(|(used, s)| (crate::host::references(&s.buffer) > 1, used, s))
-        .collect();
-    ranked.sort_by_key(|(pinned, used, _)| (*pinned, *used));
 
+    let mut attempted = 0usize;
+    let mut last_attempted: Option<(u64, u64)> = None;
     let mut allocated = 0u64;
     let mut freed = 0u64;
-    for (_, _, copy) in ranked {
+    for (used, copy) in ranked {
+        if attempted >= max_buffers || (attempted > 0 && began.elapsed() >= deadline) {
+            break;
+        }
         let rem = budget_bytes.saturating_sub(allocated);
         if rem == 0 {
             break;
@@ -6446,9 +6514,12 @@ pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> 
         }
         if crate::host::flights_write(start as usize, (start + len) as usize)
             || demote_eligible(&copy, idle_ms, idle_frames).is_none()
+            || !is_demotable_table_entry(&copy, start)
         {
             continue;
         }
+        attempted += 1;
+        last_attempted = Some((used, copy.id));
         let Some(replacement) = mirrored_with(start, len, PlaceMode::SharedOnly) else {
             continue;
         };
@@ -6469,6 +6540,7 @@ pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> 
             if entry.taken
                 || entry.upload
                 || Arc::strong_count(&copy) != 2
+                || crate::host::references(&copy.buffer) != 1
                 || demote_eligible(&copy, idle_ms, idle_frames).is_none()
             {
                 continue;
@@ -6480,6 +6552,9 @@ pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> 
         crate::cardmem::placeline::note(&replacement);
         crate::host::retire(old);
         freed += bytes;
+    }
+    if let Some(key) = last_attempted {
+        *DEMOTE_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     }
     freed
 }
@@ -6648,6 +6723,36 @@ mod idle_sweep_tests {
         assert!(!PlaceMode::SharedOnly.allows_shared_slab());
         assert!(PlaceMode::Any.allows_shared_slab());
         assert!(PlaceMode::CardOnly.allows_shared_slab());
+    }
+
+    #[test]
+    fn rotate_demote_candidates_prevents_starvation_after_failed_or_demoted_entries() {
+        // Initial pass (`cursor == None`) keeps coldest-first `(used, id)` order.
+        let mut pass1 = vec![(1u64, 10u64), (1, 15), (2, 20), (3, 30)];
+        rotate_demote_candidates(&mut pass1, None, |&k| k);
+        assert_eq!(pass1, vec![(1, 10), (1, 15), (2, 20), (3, 30)]);
+
+        // Persistently failing head `(1, 10)` advances cursor; Pass 2 starts at `(1, 15)`.
+        let mut pass2 = vec![(1, 10), (1, 15), (2, 20), (3, 30)];
+        rotate_demote_candidates(&mut pass2, Some((1, 10)), |&k| k);
+        assert_eq!(pass2, vec![(1, 15), (2, 20), (3, 30), (1, 10)]);
+
+        // Second failing head `(1, 15)` advances cursor; Pass 3 starts at `(2, 20)`.
+        let mut pass3 = vec![(1, 10), (1, 15), (2, 20), (3, 30)];
+        rotate_demote_candidates(&mut pass3, Some((1, 15)), |&k| k);
+        assert_eq!(pass3, vec![(2, 20), (3, 30), (1, 10), (1, 15)]);
+
+        // After `(2, 20)` is demoted and removed from `CARDED`, cursor `(2, 20)`
+        // still advances directly to `(3, 30)` without re-hitting `(1, 10)` or `(1, 15)`.
+        let mut pass4 = vec![(1, 10), (1, 15), (3, 30)];
+        rotate_demote_candidates(&mut pass4, Some((2, 20)), |&k| k);
+        assert_eq!(pass4, vec![(3, 30), (1, 10), (1, 15)]);
+
+        // Once the tail `(3, 30)` is demoted, the cursor wraps back to index 0
+        // (picking up newly unpinned older entries before retrying failed heads).
+        let mut pass5 = vec![(1, 5), (1, 10), (1, 15)];
+        rotate_demote_candidates(&mut pass5, Some((3, 30)), |&k| k);
+        assert_eq!(pass5, vec![(1, 5), (1, 10), (1, 15)]);
     }
 }
 

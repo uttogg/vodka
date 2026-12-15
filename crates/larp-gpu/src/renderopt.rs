@@ -155,6 +155,46 @@ mod made_tests {
         assert!(!super::default_on(Some(" off ")));
         assert!(!super::default_on(Some("FALSE")));
     }
+
+    #[test]
+    fn reap_limits_tighten_under_vram_pressure_without_disabling_small_drops() {
+        use super::{
+            MOST_BYTES, MOST_OBJECTS, OVER_BUDGET_BYTES, OVER_BUDGET_OBJECTS, TIGHT_BYTES,
+            TIGHT_OBJECTS, reap_limits,
+        };
+        let f = crate::cardmem::Figures {
+            budget: 5226 << 20,
+            used: 0,
+            system: 5226 << 20,
+        };
+        assert_eq!(reap_limits(None), (MOST_OBJECTS, MOST_BYTES, false));
+        assert_eq!(
+            reap_limits(Some(crate::cardmem::Figures { used: f.target() - 1, ..f })),
+            (MOST_OBJECTS, MOST_BYTES, false)
+        );
+        assert_eq!(
+            reap_limits(Some(crate::cardmem::Figures { used: f.target(), ..f })),
+            (TIGHT_OBJECTS, TIGHT_BYTES, true)
+        );
+        assert_eq!(
+            reap_limits(Some(crate::cardmem::Figures { used: f.budget, ..f })),
+            (OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES, true)
+        );
+        assert_eq!(
+            reap_limits(Some(crate::cardmem::Figures { used: f.budget + (1 << 20), ..f })),
+            (OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES, true)
+        );
+        // Under VRAM pressure (`conservative == true`), transient COM refcount > 1
+        // (`bytes == 0`) must NOT bypass the cap: charge `estimated_bytes` instead.
+        assert_eq!(super::reap_charge(0, 32 << 20, false), 0);
+        assert_eq!(super::reap_charge(0, 32 << 20, true), 32 << 20);
+        assert!(!super::reap_fits(0, 0, super::reap_charge(0, 32 << 20, true), OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES));
+        assert!(!super::reap_fits(0, 0, super::reap_charge(0, 32 << 20, true), TIGHT_OBJECTS, TIGHT_BYTES));
+        // Shrinking limits dynamically while backlog exceeds the new cap must not underflow.
+        assert!(super::reap_fits(10, 32 << 20, 0, OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES));
+        assert!(!super::reap_fits(10, 32 << 20, 64 << 10, OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES));
+        assert!(!super::reap_fits(OVER_BUDGET_OBJECTS, 0, 0, OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES));
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -218,11 +258,51 @@ impl Mirror {
 
 const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
+const TIGHT_OBJECTS: usize = 512;
+const TIGHT_BYTES: u64 = 16 << 20;
+const OVER_BUDGET_OBJECTS: usize = 128;
+const OVER_BUDGET_BYTES: u64 = 4 << 20;
 const SLICE: usize = 256;
+
+fn reap_limits(figures: Option<crate::cardmem::Figures>) -> (usize, u64, bool) {
+    match figures {
+        Some(f) if f.budget != 0 && f.used >= f.budget => (OVER_BUDGET_OBJECTS, OVER_BUDGET_BYTES, true),
+        Some(f) if f.budget != 0 && f.used >= f.target() => (TIGHT_OBJECTS, TIGHT_BYTES, true),
+        _ => (MOST_OBJECTS, MOST_BYTES, false),
+    }
+}
+
+fn reap_charge(bytes: u64, estimated_bytes: u64, conservative: bool) -> u64 {
+    if conservative { estimated_bytes } else { bytes }
+}
+
+fn reap_fits(objects: usize, bytes: u64, item_bytes: u64, max_objects: usize, max_bytes: u64) -> bool {
+    objects < max_objects && item_bytes <= max_bytes.saturating_sub(bytes)
+}
+
+/// Heuristic resource byte estimate for async reaper backlog accounting
+/// (exact width for buffers; 4 bytes/texel approximation with mip factor for
+/// textures). Backlog caps (`MOST_BYTES`, `TIGHT_BYTES`, `OVER_BUDGET_BYTES`)
+/// bound these estimated bytes rather than exact physical VRAM allocation size.
+fn estimate_bytes(desc: &D3D12_RESOURCE_DESC) -> u64 {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        desc.Width
+    } else {
+        let texels = desc
+            .Width
+            .saturating_mul(u64::from(desc.Height))
+            .saturating_mul(u64::from(desc.DepthOrArraySize));
+        texels
+            .saturating_mul(4)
+            .saturating_mul(if desc.MipLevels > 1 { 4 } else { 3 })
+            / 3
+    }
+}
 
 pub(crate) struct Reaped {
     resource: ID3D12Resource,
     bytes: u64,
+    estimated_bytes: u64,
 }
 // SAFETY: D3D12 resources are free-threaded. The worker drops these references.
 unsafe impl Send for Reaped {}
@@ -242,15 +322,13 @@ static WAKE: Condvar = Condvar::new();
 
 impl Reaped {
     pub(crate) fn new(resource: ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Self {
+        let estimated_bytes = estimate_bytes(desc);
         let bytes = if crate::host::references(&resource) != 1 {
             0
-        } else if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            desc.Width
         } else {
-            let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
-            texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
+            estimated_bytes
         };
-        Self { resource, bytes }
+        Self { resource, bytes, estimated_bytes }
     }
 }
 
@@ -287,13 +365,13 @@ fn reaper() {
     }
 }
 
-/// Drop fence-complete resources on the worker whenever its backlog has
-/// room. A full backlog, VRAM pressure at or past target, or unavailable
-/// worker falls back to dropping here so card memory is reclaimed promptly.
+/// Drop fence-complete resources on the worker whenever its backlog has room.
+/// Under VRAM pressure, tighten the async backlog cap (in estimated bytes and
+/// object count) and charge `estimated_bytes` conservatively (even for
+/// `references > 1`) rather than shutting the reaper off completely, so small
+/// objects never stall frame/relay threads in WDDM teardown while large
+/// resources drop promptly and multi-ref batches cannot bypass the cap.
 pub(crate) fn reap(items: Vec<Reaped>) {
-    if crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
-        return;
-    }
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()
@@ -306,15 +384,20 @@ pub(crate) fn reap(items: Vec<Reaped>) {
     }) {
         return;
     }
+    let (max_objects, max_bytes, conservative) = reap_limits(crate::cardmem::figures());
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
-    for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
+    for mut item in items {
+        let charge = reap_charge(item.bytes, item.estimated_bytes, conservative);
+        if !reap_fits(backlog.objects, backlog.bytes, charge, max_objects, max_bytes) {
             overflow.push(item);
             continue;
         }
+        // Record the exact amount charged so `reaper()` subtracts the matching
+        // byte count when releasing this item.
+        item.bytes = charge;
         backlog.objects += 1;
-        backlog.bytes += item.bytes;
+        backlog.bytes += charge;
         backlog.pending.push_back(item);
     }
     let wake = !backlog.pending.is_empty();

@@ -569,12 +569,14 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 }
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
-// processor alongside title recording and list translation. Leave dedicated E-core
-// placement and explicit worker overrides alone. Two workers on a 6C/12T
-// host kept the camera transition smooth even on the initial cache miss.
+// processor alongside title recording and list translation. On hybrid CPUs
+// with dedicated E-cores (>= 4), keep half the E-core pool as steady Normal-
+// priority primaries and reserve the remaining E-cores for BELOW_NORMAL burst
+// workers so outdoor streaming never saturates every E-core needed by list
+// translation, compaction, and async COM/heap teardown.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
-        base.min(ecores)
+        base.min((ecores / 2).max(2))
     } else if parallelism <= 12 {
         base.min(2)
     } else {
@@ -583,12 +585,13 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
 }
 
 /// Low-priority overflow workers on smaller non-hybrid CPUs (<=12 threads,
-/// e.g. 6C/12T) where `streaming_workers` caps primary workers to 2. They stay
-/// asleep during light streaming and only assist during
-/// cold-driving bursts or when High/Realtime lanes wait behind busy primaries.
+/// e.g. 6C/12T) and hybrid E-core pools where `streaming_workers` reserves half
+/// the E-cores for frame helpers. They stay asleep during light streaming and
+/// assist during cold-driving bursts or when High/Realtime lanes wait behind
+/// busy primaries, without preempting Normal/Above-Normal frame translators.
 fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
     if ecores >= 4 {
-        0
+        base.min(ecores).saturating_sub(primary).min(4)
     } else {
         base.saturating_sub(primary).min(2)
     }
@@ -661,15 +664,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                 (primary, burst_workers_for(base, primary, ecores))
             }
         };
+        let hybrid_ecores = ecores >= 4;
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
             let reader = (slot, workers + burst);
+            let leading = !helper && reader.0 < 2;
             let started = std::thread::Builder::new()
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
-                    work(scheduler, helper, reader.0 < 2);
+                    work(scheduler, helper, leading, hybrid_ecores);
                 })
                 .is_ok();
             slot += usize::from(started);
@@ -731,11 +736,12 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-// Overflow workers have already passed burst_needed(). Let them compete
-// at normal priority. Limit matching frame-thread priority to two primaries
-// on >16T hosts so <=8C/16T CPUs do not let I/O decompression preempt
-// Host::submit, thin translators, or audio. An explicit priority keeps the
-// existing fixed policy, including translator matching.
+// Non-hybrid overflow workers that pass burst_needed() compete at normal
+// priority via `adaptive`; hybrid E-core burst workers set `adaptive = false`
+// so they stay at `BELOW_NORMAL`. Limit matching frame-thread priority to two
+// primaries on >16T hosts so <=8C/16T CPUs do not let I/O decompression
+// preempt Host::submit, thin translators, or audio. An explicit priority keeps
+// the existing fixed policy, including translator matching.
 fn active_priority(base: i32, burst: bool, adaptive: bool, boost: bool, allow_above_normal: bool) -> i32 {
     if adaptive && boost {
         base.max(if !burst && allow_above_normal {
@@ -760,8 +766,15 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
     }
 }
 
+/// Whether a worker may adaptively raise its priority while running queued work.
+/// Hybrid E-core burst workers stay at `BELOW_NORMAL` even under heavy backlogs
+/// so only the primary E-core half competes at `NORMAL` alongside frame helpers.
+fn adaptive_worker(auto: bool, burst: bool, leading: bool, hybrid_ecores: bool) -> bool {
+    auto && (leading || (burst && !hybrid_ecores))
+}
+
 /// Run the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
+fn work(scheduler: &'static Scheduler, burst: bool, leading: bool, hybrid_ecores: bool) {
     crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
@@ -776,7 +789,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
     } else {
         primary
     };
-    let adaptive = auto && (burst || leading);
+    let adaptive = adaptive_worker(auto, burst, leading, hybrid_ecores);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
@@ -1987,7 +2000,9 @@ mod queue_tests {
         assert_eq!(streaming_workers(4, 8, 0), 2);
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
-        assert_eq!(streaming_workers(12, 12, 6), 6);
+        assert_eq!(streaming_workers(12, 12, 6), 3);
+        assert_eq!(streaming_workers(12, 14, 8), 4);
+        assert_eq!(streaming_workers(12, 12, 4), 2);
         assert_eq!(streaming_workers(12, 16, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
@@ -2108,6 +2123,9 @@ mod queue_tests {
         assert_eq!(burst_workers_for(4, 2, 0), 2);
         assert_eq!(burst_workers_for(12, 2, 0), 2);
         assert_eq!(burst_workers_for(12, 12, 0), 0);
+        assert_eq!(burst_workers_for(12, 2, 4), 2);
+        assert_eq!(burst_workers_for(12, 3, 6), 3);
+        assert_eq!(burst_workers_for(12, 4, 8), 4);
         assert_eq!(burst_workers_for(12, 4, 4), 0);
 
         let mut lanes = test_lanes(STAGING);
@@ -2228,8 +2246,17 @@ mod queue_tests {
         assert_eq!(active_priority(0, false, false, first.boost, true), 0);
         assert_eq!(active_priority(2, false, false, first.boost, true), 2);
         let helper = lanes.start_for(true, &Condvar::new()).unwrap();
-        assert_eq!(active_priority(-1, true, true, helper.boost, true), 0);
-        assert_eq!(active_priority(-1, true, true, helper.boost, false), 0);
+        // Non-hybrid burst workers adaptively boost to Normal while assisting;
+        // hybrid E-core burst workers disable adaptive boost and stay BELOW_NORMAL.
+        assert!(adaptive_worker(true, true, false, false));
+        assert!(!adaptive_worker(true, true, false, true));
+        assert!(!adaptive_worker(false, true, false, false));
+        assert!(adaptive_worker(true, false, true, true));
+        assert!(!adaptive_worker(true, false, false, true));
+        assert_eq!(active_priority(-1, true, adaptive_worker(true, true, false, false), helper.boost, true), 0);
+        assert_eq!(active_priority(-1, true, adaptive_worker(true, true, false, false), helper.boost, false), 0);
+        assert_eq!(active_priority(-1, true, adaptive_worker(true, true, false, true), helper.boost, true), -1);
+        assert_eq!(active_priority(-1, true, adaptive_worker(true, true, false, true), helper.boost, false), -1);
         assert_eq!(active_priority(-1, true, false, helper.boost, true), -1);
         lanes.finish(&helper, Ok(()));
         lanes.finish(&first, Ok(()));

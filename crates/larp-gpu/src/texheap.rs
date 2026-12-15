@@ -99,8 +99,6 @@ fn allocator_flags() -> u32 {
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
-const BLOCK_ULTRA_COMPACT: u64 = 16 << 20;
-const ULTRA_COMPACT_BUDGET: u64 = 6656 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -110,8 +108,12 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     {
         return mb << 20;
     }
+    // Keep 32 MiB top blocks on < 10 GiB cards (including 6 GB cards): shrinking
+    // top blocks to 16 MiB cuts pool[3] (1-4 MiB textures) to 8 MiB and pool[4]
+    // (>4 MiB) to 16 MiB, where a single 4 MiB or 8 MiB texture is <= 50% full
+    // (`SPARSE_MILLI`) yet cannot fit into any fuller block, triggering relentless
+    // compaction and thousands of `no_room` refusals.
     match figures {
-        Some(f) if f.budget != 0 && f.budget < ULTRA_COMPACT_BUDGET => BLOCK_ULTRA_COMPACT,
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -500,7 +502,7 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, card(5226 << 20, 0)), BLOCK_ULTRA_COMPACT);
+        assert_eq!(select_block_size(None, card(5226 << 20, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
@@ -537,17 +539,18 @@ mod tests {
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_ULTRA_COMPACT);
+        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
     }
 
     #[test]
-    fn six_gb_ultra_compact_blocks_halve_compaction_slack_threshold() {
+    fn six_gb_cards_keep_32_mib_compact_blocks_to_avoid_compaction_thrashing() {
         let rtx3060 = crate::cardmem::Figures { budget: 5226 << 20, used: 0, system: 5226 << 20 };
         let block = select_block_size(None, Some(rtx3060));
-        assert_eq!(block, BLOCK_ULTRA_COMPACT);
-        // 48 MiB slack over target triggers compaction at 16 MiB blocks (vs 96 MiB at 32 MiB).
-        assert!(compaction_wanted(784 << 20, 736 << 20, block, true));
-        assert!(!compaction_wanted(784 << 20, 736 << 20, BLOCK_COMPACT, true));
+        assert_eq!(block, BLOCK_COMPACT);
+        // 48 MiB working slack stays quiet instead of spinning compaction every frame;
+        // 96 MiB (3 blocks) still triggers compaction over target.
+        assert!(!compaction_wanted(784 << 20, 736 << 20, block, true));
+        assert!(compaction_wanted(784 << 20, 688 << 20, block, true));
     }
 }

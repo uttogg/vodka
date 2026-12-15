@@ -1302,8 +1302,14 @@ enum ThinCoresMode {
 }
 
 impl ThinCoresMode {
-    fn resolve(asked: Option<&str>, frame_threads: usize, bg_ecores: usize) -> Self {
-        let auto = || if frame_threads <= 8 && bg_ecores >= 4 { Self::Ecores } else { Self::All };
+    fn resolve(asked: Option<&str>, _frame_threads: usize, bg_ecores: usize) -> Self {
+        // Leave `auto` unrestricted (`All`) even on narrow-P-core hybrid CPUs
+        // (e.g. 6P/6T SMT-off + 8E): steering critical-path translators onto
+        // E-cores puts them behind background dstorage/pipeline workers on the
+        // slower cores and doubles outdoor `thin_wait_ms`. With `All`, Windows
+        // runs translators on idle E-cores during subrender recording and lets
+        // demand-boosted translators immediately claim fast P-cores at submit.
+        let auto = || Self::All;
         match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("1" | "fast" | "pcores") => Self::Fast,
             Some("0" | "off" | "all") => Self::All,
@@ -3204,12 +3210,13 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn hybrid_thin_core_mode_steers_narrow_pcore_hosts_onto_ecores_with_overrides() {
+    fn hybrid_thin_core_mode_defaults_to_all_and_honors_explicit_overrides() {
         use super::{ThinCoresMode, threads_for};
-        // 6P/6T SMT-off + 8E (i7-12700H): auto picks Ecores and 8 translators.
-        assert_eq!(ThinCoresMode::resolve(None, 6, 8), ThinCoresMode::Ecores);
-        assert_eq!(ThinCoresMode::resolve(Some("auto"), 6, 8), ThinCoresMode::Ecores);
-        assert_eq!(threads_for(None, ThinCoresMode::Ecores, 6, 8, 14), 8);
+        // 6P/6T SMT-off + 8E (i7-12700H): auto stays All (7 translators) so
+        // critical-path translators can immediately use P-cores on submit.
+        assert_eq!(ThinCoresMode::resolve(None, 6, 8), ThinCoresMode::All);
+        assert_eq!(ThinCoresMode::resolve(Some("auto"), 6, 8), ThinCoresMode::All);
+        assert_eq!(threads_for(None, ThinCoresMode::All, 6, 8, 14), 7);
         // 6P/12T SMT-on + 8E: auto stays All (half of 20 = 8).
         assert_eq!(ThinCoresMode::resolve(None, 12, 8), ThinCoresMode::All);
         assert_eq!(threads_for(None, ThinCoresMode::All, 12, 8, 20), 8);
@@ -3219,6 +3226,8 @@ mod scheduler_tests {
         // Explicit overrides.
         assert_eq!(ThinCoresMode::resolve(Some("all"), 6, 8), ThinCoresMode::All);
         assert_eq!(ThinCoresMode::resolve(Some("fast"), 6, 8), ThinCoresMode::Fast);
+        assert_eq!(ThinCoresMode::resolve(Some("ecores"), 6, 8), ThinCoresMode::Ecores);
+        assert_eq!(threads_for(None, ThinCoresMode::Ecores, 6, 8, 14), 8);
         assert_eq!(ThinCoresMode::resolve(Some("ecores"), 12, 8), ThinCoresMode::Ecores);
         assert_eq!(ThinCoresMode::resolve(Some("ecores"), 12, 0), ThinCoresMode::All);
         assert_eq!(threads_for(Some(4), ThinCoresMode::Ecores, 6, 8, 14), 4);

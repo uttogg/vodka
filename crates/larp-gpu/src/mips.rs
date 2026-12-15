@@ -2783,9 +2783,17 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // same pressure policy. Both publish on submit. 0 disables compaction,
 // and always forces fragmentation checks even without pressure.
 
-/// The most bytes and textures moved at one look under VRAM pressure.
+/// The most bytes and textures moved at one look (used by `Limits::full()` in tests).
+#[cfg(test)]
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
+#[cfg(test)]
 const COMPACT_MOST_TEXTURES: usize = 48;
+/// Bounded per-frame slices under VRAM pressure so `Host::mips_send` does not
+/// absorb a 48-texture / 32 MiB copy & descriptor-remake burst in a single frame.
+const COMPACT_BUDGET_BYTES: u64 = 24 << 20;
+const COMPACT_BUDGET_TEXTURES: usize = 24;
+const COMPACT_PRESSURE_BYTES: u64 = 16 << 20;
+const COMPACT_PRESSURE_TEXTURES: usize = 16;
 /// Smaller preventive work slices when VRAM is healthy (under target, level 0),
 /// keeping per-frame copy & descriptor-remake bursts off the frame-time tail.
 const COMPACT_CALM_BYTES: u64 = 8 << 20;

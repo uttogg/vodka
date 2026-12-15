@@ -351,8 +351,10 @@ impl Limits {
 
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
         let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
-        let (max_textures, max_bytes) = if under_pressure {
-            (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
+        let (max_textures, max_bytes) = if pressure.at_budget {
+            (COMPACT_BUDGET_TEXTURES, COMPACT_BUDGET_BYTES)
+        } else if under_pressure {
+            (COMPACT_PRESSURE_TEXTURES, COMPACT_PRESSURE_BYTES)
         } else {
             (COMPACT_CALM_TEXTURES, COMPACT_CALM_BYTES)
         };

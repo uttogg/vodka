@@ -462,10 +462,13 @@ struct DeferredBytes<'a> {
 fn reserve_release(
     pending: &AtomicU64,
     bytes: u64,
+    on_card: bool,
     upload_limit: usize,
     card: Option<crate::cardmem::Figures>,
 ) -> Option<DeferredBytes<'_>> {
-    if upload_limit < UPLOAD_LIMIT || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+    if upload_limit < UPLOAD_LIMIT
+        || (on_card && card.is_some_and(|f| f.budget != 0 && f.used >= f.target()))
+    {
         return None;
     }
     pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -503,7 +506,14 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
     static PENDING: AtomicU64 = AtomicU64::new(0);
     let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
-    let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
+    let on_card = heaps.iter().any(|(kind, _)| kind.on_card());
+    let reservation = reserve_release(
+        &PENDING,
+        bytes,
+        on_card,
+        UPLOAD_SPARES.load(Ordering::Relaxed),
+        crate::cardmem::figures(),
+    );
     let batch = ReleaseBatch { heaps, reservation };
     if batch.reservation.is_none() {
         return;
@@ -758,7 +768,6 @@ pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
     let now = crate::host::now_ms();
-    let over = f.over_budget();
     let mut released = Vec::new();
     for kind in CARD_KINDS {
         let mut pool = pool(kind);
@@ -768,9 +777,7 @@ pub(crate) fn trim_idle_card_spare() {
                 && let Some(spare) = slot.take()
             {
                 released.push((kind, spare));
-                if !over {
-                    break;
-                }
+                break;
             }
         }
     }
@@ -816,7 +823,7 @@ mod tests {
     #[test]
     fn deferred_release_charges_batches_through_destruction_and_never_exceeds_256_mib() {
         let pending = AtomicU64::new(0);
-        let reserve = |bytes| reserve_release(&pending, bytes, UPLOAD_LIMIT, None);
+        let reserve = |bytes| reserve_release(&pending, bytes, true, UPLOAD_LIMIT, None);
         let in_driver = reserve(HEAP).unwrap();
         let queued = reserve(2 * SMALL_CARD_HEAP).unwrap();
         assert_eq!(pending.load(Ordering::Relaxed), 256 << 20);
@@ -834,13 +841,19 @@ mod tests {
         use crate::cardmem::Figures;
         let pending = AtomicU64::new(0);
         let f = Figures { budget: 8 << 30, system: 12 << 30, used: 0 };
-        let reserve = |limit, used| reserve_release(&pending, HEAP, limit, Some(Figures { used, ..f }));
-        assert!(reserve(UPLOAD_LIMIT, f.target() - 1).is_some());
+        let reserve = |on_card, limit, used| {
+            reserve_release(&pending, HEAP, on_card, limit, Some(Figures { used, ..f }))
+        };
+        assert!(reserve(true, UPLOAD_LIMIT, f.target() - 1).is_some());
         for used in [f.target(), f.budget, f.budget + 1] {
-            assert!(reserve(UPLOAD_LIMIT, used).is_none());
+            // VRAM heaps reclaim synchronously under VRAM pressure, while PC-RAM
+            // upload heaps keep deferring off translator threads while host RAM is healthy.
+            assert!(reserve(true, UPLOAD_LIMIT, used).is_none());
+            assert!(reserve(false, UPLOAD_LIMIT, used).is_some());
         }
         for limit in [0, 1] {
-            assert!(reserve(limit, 0).is_none());
+            assert!(reserve(true, limit, 0).is_none());
+            assert!(reserve(false, limit, 0).is_none());
         }
         assert_eq!(pending.load(Ordering::Relaxed), 0);
     }
@@ -1002,9 +1015,15 @@ mod tests {
         assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
-        // Geometry's chunks keep the card's buffer heaps (they are not fixed upstream either),
-        // and so does anything larger than a fixed heap.
-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
+        // Geometry's 4 MiB chunks route to CardTilesFixed on <=6 GB cards to eliminate
+        // 32 MiB heap fragmentation, and keep Kind::Card on larger GPUs; anything larger
+        // than a fixed heap always keeps Kind::Card.
+        let expected_geom = if card_heap_size() <= ULTRA_SMALL_CARD_HEAP {
+            Kind::CardTilesFixed
+        } else {
+            Kind::Card
+        };
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), expected_geom);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
     }
@@ -1109,6 +1128,21 @@ mod tests {
         assert_eq!(card_heap_size_for(0), HEAP);
         // PC-RAM heaps stay 64 MiB on 6 GB cards so 32 GB upload pools do not shrink.
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
+    }
+
+    #[test]
+    fn six_gb_cards_route_geometry_sparse_chunks_to_fixed_4_mib_heaps() {
+        use crate::hostmem::Pool;
+        // On <=6 GB cards, 4 MiB streamed Geometry chunks get dedicated 4 MiB
+        // CardTilesFixed heaps (1:1 mapping, 0% fragmentation on unmap) instead
+        // of stranding hundreds of MiB inside partially occupied 32 MiB heaps.
+        assert_eq!(fixed_kind_for(Kind::Card, Pool::Geometry, 4 << 20, true), Kind::CardTilesFixed);
+        assert_eq!(fixed_kind_for(Kind::Card, Pool::Geometry, 8 << 20, true), Kind::Card);
+        assert_eq!(fixed_kind_for(Kind::Card, Pool::Geometry, 4 << 20, false), Kind::Card);
+        assert_eq!(fixed_kind_for(Kind::Upload, Pool::Geometry, 4 << 20, true), Kind::Upload);
+        assert_eq!(fixed_kind_for(Kind::Card, Pool::RayTracing, 1 << 20, false), Kind::CardTilesFixed);
+        assert_eq!(fixed_kind_for(Kind::Card, Pool::RayTracing, 1 << 20, true), Kind::CardTilesFixed);
+        assert_eq!(fixed_kind_for(Kind::Card, Pool::Copies, 4 << 20, true), Kind::Card);
     }
 }
 
@@ -1302,15 +1336,26 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's
 /// chunks of ray tracing (the structures' and positions' pool's, `crate::sparse`, which never
-/// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`); the
-/// rest as asked.
-fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+/// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`). On
+/// 6 GB-class cards (`card_heap_size() <= ULTRA_SMALL_CARD_HEAP`), streamed `Pool::Geometry`
+/// chunks (`4 MiB == FIXED_TILE_HEAP`, `crate::pieces`) also route to `CardTilesFixed` so each
+/// chunk owns a 1:1 4 MiB heap and returns VRAM immediately on unmap instead of stranding
+/// 400–650 MiB of fragmented free space inside 32 MiB `Kind::Card` heaps.
+fn fixed_kind_for(kind: Kind, pool: crate::hostmem::Pool, len: u64, tight_card: bool) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card
+            if (matches!(pool, crate::hostmem::Pool::RayTracing)
+                || (tight_card && matches!(pool, crate::hostmem::Pool::Geometry)))
+                && len <= FIXED_TILE_HEAP =>
+        {
             Kind::CardTilesFixed
         }
         kind => kind,
     }
+}
+
+fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+    fixed_kind_for(kind, pool, len, card_heap_size() <= ULTRA_SMALL_CARD_HEAP)
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the

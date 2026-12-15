@@ -8,9 +8,33 @@ use crate::askwhy::Who;
 use crate::shadow::Shadow;
 
 const PER_FRAME: u64 = 64 << 20;
+/// Bounded per-pass demotion slice under `submitted.lock()` so cold-shadow
+/// demotion does not stall `HITCH_PRE_PREP` across multiple blocking WDDM
+/// allocations or hold `BUFFERS.write()` repeatedly every frame. Over the
+/// hard VRAM budget, allow a single large unpinned shadow (up to `PER_FRAME`,
+/// still capped to 16 MiB on low RAM inside `shadow::demote_cold`) so shadows
+/// larger than 16 MiB are never permanently stranded in VRAM.
+const DEMOTE_PER_PASS: u64 = 16 << 20;
+const DEMOTE_OVER_BUDGET_PASS: u64 = PER_FRAME;
+const DEMOTE_INTERVAL_FRAMES: u64 = 15;
+const DEMOTE_MAX_BUFFERS: usize = 2;
+const DEMOTE_OVER_BUDGET_MAX_BUFFERS: usize = 1;
+const DEMOTE_DEADLINE: std::time::Duration = std::time::Duration::from_micros(1_500);
 const UNTRACKED: u64 = 0;
 const SPILLED: u64 = 1;
 const INELIGIBLE: u64 = u64::MAX;
+
+fn demote_due(last: u64, frame: u64) -> bool {
+    last == u64::MAX || frame < last || frame.saturating_sub(last) >= DEMOTE_INTERVAL_FRAMES
+}
+
+fn demote_policy(over_budget: bool) -> (u64, u64, u64, usize) {
+    if over_budget {
+        (DEMOTE_OVER_BUDGET_PASS, 2_000, 30, DEMOTE_OVER_BUDGET_MAX_BUFFERS)
+    } else {
+        (DEMOTE_PER_PASS, 5_000, 60, DEMOTE_MAX_BUFFERS)
+    }
+}
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -92,20 +116,31 @@ pub(crate) fn mover() {
     }
 
     // Past the target, cold card copies give VRAM back instead of promoting
-    // more into it: prune dead/ineligible spill entries first (outside
-    // `demote_cold` so `placeline::note` never nests `SPILLS`), then demote
-    // up to a frame's worth of idle read-only shadows to system RAM (they
-    // re-promote through the spill path when asked for again with room).
+    // more into it: pace demotion + spill pruning to `DEMOTE_INTERVAL_FRAMES`
+    // and bound each pass via `demote_policy` + soft `DEMOTE_DEADLINE` so
+    // `submitted.lock()` does not run multi-buffer demotion bursts every frame
+    // (individual synchronous WDDM calls remain non-preemptible).
     // (Adapted from skuza-oss/vodka #975.)
     if let Some(f) = super::figures()
         && f.used > f.target()
     {
+        static LAST_DEMOTE: AtomicU64 = AtomicU64::new(u64::MAX);
+        if !demote_due(LAST_DEMOTE.load(Relaxed), frame) {
+            return;
+        }
+        LAST_DEMOTE.store(frame, Relaxed);
         {
             let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
             prune_spills_in(&mut spills, |copy| copy.place.eligible());
         }
-        let (idle_ms, idle_frames) = if f.used > f.budget { (2_000, 30) } else { (5_000, 60) };
-        let demoted = crate::shadow::demote_cold(PER_FRAME, idle_ms, idle_frames);
+        let (budget_bytes, idle_ms, idle_frames, max_buffers) = demote_policy(f.used > f.budget);
+        let demoted = crate::shadow::demote_cold(
+            budget_bytes,
+            idle_ms,
+            idle_frames,
+            max_buffers,
+            DEMOTE_DEADLINE,
+        );
         if demoted != 0 {
             tracing::debug!(
                 frame,
@@ -428,5 +463,24 @@ mod tests {
         prune_spills_in(&mut spills, Mark::eligible);
         assert_eq!(spills.len(), 1);
         assert!(spills[0].upgrade().is_some_and(|m| Arc::ptr_eq(&m, &live_eligible)));
+    }
+
+    #[test]
+    fn demote_due_enforces_frame_cooldown_and_handles_initial_or_reset_frames() {
+        assert!(demote_due(u64::MAX, 0));
+        assert!(demote_due(u64::MAX, 100));
+        assert!(!demote_due(100, 100));
+        assert!(!demote_due(100, 100 + DEMOTE_INTERVAL_FRAMES - 1));
+        assert!(demote_due(100, 100 + DEMOTE_INTERVAL_FRAMES));
+        // Frame counter reset or wrap runs immediately instead of stalling.
+        assert!(demote_due(100, 5));
+        // Under soft target pressure, keep demotion to 16 MiB / 2 buffers; over
+        // the hard VRAM budget, allow 1 large shadow up to 64 MiB so >16 MiB
+        // cold copies are not permanently stranded.
+        assert_eq!(demote_policy(false), (DEMOTE_PER_PASS, 5_000, 60, DEMOTE_MAX_BUFFERS));
+        assert_eq!(
+            demote_policy(true),
+            (DEMOTE_OVER_BUDGET_PASS, 2_000, 30, DEMOTE_OVER_BUDGET_MAX_BUFFERS)
+        );
     }
 }

@@ -232,9 +232,21 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
             at_budget: false,
         },
     );
-    assert_eq!(pressure.max_textures, COMPACT_MOST_TEXTURES);
-    assert_eq!(pressure.max_bytes, COMPACT_MOST_BYTES);
+    assert_eq!(pressure.max_textures, COMPACT_PRESSURE_TEXTURES);
+    assert_eq!(pressure.max_bytes, COMPACT_PRESSURE_BYTES);
     assert!(pressure.deadline.is_some());
+
+    let budget = Limits::for_pass(
+        Caller::Worker,
+        Pressure {
+            level: 2,
+            over_target: true,
+            at_budget: true,
+        },
+    );
+    assert_eq!(budget.max_textures, COMPACT_BUDGET_TEXTURES);
+    assert_eq!(budget.max_bytes, COMPACT_BUDGET_BYTES);
+    assert!(budget.deadline.is_none());
 
     // An already-expired deadline stops after at most one placement so a sync
     // pass cannot stall the submission thread across dozens of relocations.
