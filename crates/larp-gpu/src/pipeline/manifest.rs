@@ -112,6 +112,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
+    // Kept-mip retention floor over budget (mips.rs kept_floor).
+    "LARP_KEPT_FLOOR_MB",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
@@ -203,6 +205,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
+    // NVIDIA DRS profile crash workaround (nvprofile.rs).
+    "LARP_NV_DISABLE_PS_SPEC",
+    // Texture streaming pressure at run time; no shader or blob changes (#2766).
+    "LARP_NEAR_THIN_OVER_BUDGET",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
     "LARP_DISABLE_ECOQOS",
     "LARP_PROMOTED_STAGE_CACHE",
@@ -958,6 +964,7 @@ mod tests {
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_NV_DISABLE_PS_SPEC", "LARP_NEAR_THIN_OVER_BUDGET", "LARP_KEPT_FLOOR_MB",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",

@@ -53,9 +53,70 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The shader heap setting and the bit of its value that is set.
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
+
+/// NVIDIA 621.xx D3D12 `nvwgf2umx.dll+0xb16efc` crash workaround:
+///
+/// On 621.35/621.40, `Present()` calls into `ThreadEngine` (the driver's
+/// `PS_ASYNC_SHADER_SCHEDULER`) and prunes pixel-shader specialization nodes
+/// older than 16 frames (`[rsi+0x3A0]`), dereferencing a dangling owner pointer
+/// (`[rcx+0x60] -> [rax]`, faulting at `[owner+0x1a8]`).
+///
+/// - `PS_SCHEDULER_FLAGS` (`0x00313536`):
+///   - bit 16 (`0x00010000`) gives `ThreadEngine` private `ThreadPool` objects
+///     instead of sharing `device+0xC970+0x3200`, so capping its workers to 0
+///     cannot be bypassed by another subsystem and does not starve other pools;
+///   - bit 3 (`0x00000008`) bypasses both `Present()`-time stale-entry pruning
+///     loops as belt-and-suspenders.
+/// - `PS_SCHEDULER_MAX_THREADS` (`0x00313537`, default `0xFFFF_FFFF` when
+///   absent, read only in `ThreadEngine::Init`): setting `0` initializes the
+///   Stage 1 specialization pool with 0 workers, causing both enqueue and
+///   draw-time checks to cleanly skip dynamic pixel-shader re-specialization
+///   so `[rsi+0x3A0]` remains empty from startup to shutdown.
+///
+/// Controlled by `LARP_NV_DISABLE_PS_SPEC` (default on; `=0`/`off` skips
+/// writing these two DRS entries, leaving existing profile entries untouched).
+const PS_SCHEDULER_FLAGS: u32 = 0x0031_3536;
+const PS_SCHEDULER_BITS: u32 = 0x0001_0008;
+const PS_SCHEDULER_MAX_THREADS: u32 = 0x0031_3537;
+const PS_SCHEDULER_ZERO_THREADS: u32 = 0;
+
+fn disable_ps_spec() -> bool {
+    crate::enabled_by_default("LARP_NV_DISABLE_PS_SPEC")
+}
+
+/// Desired DWORD update for one NVIDIA DRS setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Desired {
+    /// Ensure all `bits` are set while preserving other bits.
+    OrBits(u32),
+    /// Ensure the setting exists and equals `value` exactly.
+    Exact(u32),
+}
+
+/// Computes the value to write for `desired`, or `None` when the profile
+/// already satisfies it.
+fn next_dword(current: Option<u32>, desired: Desired) -> Option<u32> {
+    match desired {
+        Desired::OrBits(bits) => {
+            let before = current.unwrap_or(0);
+            let now = before | bits;
+            (current.is_none() || now != before).then_some(now)
+        }
+        Desired::Exact(value) => (current != Some(value)).then_some(value),
+    }
+}
+
+/// Result of checking or updating one DRS DWORD setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingUpdate {
+    pub id: u32,
+    pub before: Option<u32>,
+    pub now: u32,
+    pub changed: bool,
+}
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -151,13 +212,22 @@ impl Drop for Session<'_> {
 pub struct Done {
     /// The program was in no profile and was put into [`PROFILE`].
     pub added: bool,
-    /// The setting's value in the profile before, and now.
+    /// The shader heap setting's value in the profile before, and now.
     pub before: u32,
     pub now: u32,
+    /// Additional DRS workarounds checked or written in the same profile.
+    pub extras: Vec<SettingUpdate>,
+}
+
+impl Done {
+    fn any_written(&self) -> bool {
+        self.added || self.before != self.now || self.extras.iter().any(|u| u.changed)
+    }
 }
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
 /// refused (0 otherwise).
+#[derive(Debug)]
 struct Refused {
     why: String,
     status: i32,
@@ -252,7 +322,86 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
+fn read_dword(api: &Api, session: Handle, profile: Handle, id: u32) -> Result<Option<u32>, Refused> {
+    let mut setting = zeroed::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
+    // SAFETY: the session, the profile and an out structure.
+    let status = unsafe { (api.get_setting)(session, profile, id, &mut *setting) };
+    match status {
+        0 if setting.kind == 0 => Ok(Some(setting.current.dword)),
+        0 => Err(format!("setting {id:#010x} is of type {}, not a DWORD", setting.kind).into()),
+        SETTING_NOT_FOUND => Ok(None),
+        _ => Err(Refused { why: format!("NvAPI_DRS_GetSetting({id:#010x}): status {status}"), status }),
+    }
+}
+
+fn ensure_dword(
+    api: &Api,
+    session: Handle,
+    profile: Handle,
+    id: u32,
+    desired: Desired,
+) -> Result<SettingUpdate, Refused> {
+    let before = read_dword(api, session, profile, id)?;
+    if let Some(now) = next_dword(before, desired) {
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        setting.id = id;
+        setting.current.dword = now;
+        // SAFETY: the session, the profile and the setting.
+        ok(
+            unsafe { (api.set_setting)(session, profile, &mut *setting) },
+            &format!("NvAPI_DRS_SetSetting({id:#010x})"),
+        )?;
+        Ok(SettingUpdate { id, before, now, changed: true })
+    } else {
+        let now = before.expect("unchanged setting already present");
+        Ok(SettingUpdate { id, before, now, changed: false })
+    }
+}
+
+/// Applies the core shader-heap setting first and persists it independently so
+/// any failure on the newer undocumented PS-scheduler workaround settings can
+/// never roll back or block `0x001ABC0F`. The two scheduler settings are then
+/// applied as a pair and persisted only when both succeed.
+fn apply_settings(
+    added: bool,
+    disable_spec: bool,
+    mut ensure_one: impl FnMut(u32, Desired) -> Result<SettingUpdate, Refused>,
+    mut save: impl FnMut() -> Result<(), Refused>,
+) -> Result<Done, Refused> {
+    let heap = ensure_one(SETTING, Desired::OrBits(BIT))?;
+    let heap_written = added || heap.changed;
+    if heap_written {
+        save()?;
+    }
+    let mut extras = Vec::new();
+    if disable_spec {
+        let pair = (|| -> Result<[SettingUpdate; 2], Refused> {
+            let flags = ensure_one(PS_SCHEDULER_FLAGS, Desired::OrBits(PS_SCHEDULER_BITS))?;
+            let threads = ensure_one(PS_SCHEDULER_MAX_THREADS, Desired::Exact(PS_SCHEDULER_ZERO_THREADS))?;
+            if flags.changed || threads.changed {
+                save()?;
+            }
+            Ok([flags, threads])
+        })();
+        match pair {
+            Ok(updates) => extras.extend(updates),
+            Err(mut err) => {
+                let heap_note = if heap_written {
+                    format!(" (shader heap {SETTING:#010x} was saved)")
+                } else {
+                    format!(" (shader heap {SETTING:#010x} already set)")
+                };
+                err.why.push_str(&heap_note);
+                return Err(err);
+            }
+        }
+    }
+    Ok(Done { added, before: heap.before.unwrap_or(0), now: heap.now, extras })
+}
+
+/// Has the required bits/values in this program's profile (the module's
 /// comment), through `api`.
 fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
@@ -302,39 +451,24 @@ fn write(api: &Api) -> Result<Done, Refused> {
         ok(found, "NvAPI_DRS_FindApplicationByName")?;
     }
 
-    let mut setting = zeroed::<Setting>();
-    setting.version = crate::reflex::version::<Setting>();
-    // SAFETY: the session, the profile and an out structure.
-    let status = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
-    let before = match status {
-        0 if setting.kind == 0 => setting.current.dword,
-        0 => return Err(format!("the setting is of type {}, not a DWORD", setting.kind).into()),
-        SETTING_NOT_FOUND => 0,
-        _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
-    };
-    let now = before | BIT;
-    if now != before {
-        let mut setting = zeroed::<Setting>();
-        setting.version = crate::reflex::version::<Setting>();
-        setting.id = SETTING;
-        setting.current.dword = now;
-        // SAFETY: the session, the profile and the setting.
-        ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
-    }
-    if added || now != before {
-        // SAFETY: the session.
-        ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
-    }
-    Ok(Done { added, before, now })
+    apply_settings(
+        added,
+        disable_ps_spec(),
+        |id, desired| ensure_dword(api, session.handle, profile, id, desired),
+        || {
+            // SAFETY: the session.
+            ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")
+        },
+    )
 }
 
 /// What [`ensure`] found or did.
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
-    Set(u32),
-    /// The bit was written.
+    /// The settings were in the profile already.
+    Set { value: u32, extras: Vec<SettingUpdate> },
+    /// One or more settings were written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
     /// administrator rights.
@@ -357,7 +491,7 @@ pub fn ensure() -> Outcome {
         Err(why) => return Outcome::NotHere(why),
     };
     match write(&api) {
-        Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
+        Ok(done) if !done.any_written() => Outcome::Set { value: done.now, extras: done.extras },
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
@@ -368,44 +502,190 @@ fn gpu_tests_leave_the_driver_profile_alone() {
     assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
 }
 
-/// Before the host device is made: the setting is in this program's driver
+#[test]
+fn desired_dword_updates_handle_absent_zero_and_bitmask_settings() {
+    // Absent setting with Exact(0) MUST write 0 (driver defaults absent 0x00313537 to 0xFFFFFFFF).
+    assert_eq!(next_dword(None, Desired::Exact(0)), Some(0));
+    assert_eq!(next_dword(Some(0xFFFF_FFFF), Desired::Exact(0)), Some(0));
+    assert_eq!(next_dword(Some(0), Desired::Exact(0)), None);
+
+    // OrBits preserves existing bits and writes only when absent or missing bits.
+    assert_eq!(next_dword(None, Desired::OrBits(PS_SCHEDULER_BITS)), Some(PS_SCHEDULER_BITS));
+    assert_eq!(next_dword(Some(0x0000_1000), Desired::OrBits(PS_SCHEDULER_BITS)), Some(0x0001_1008));
+    assert_eq!(next_dword(Some(0x0001_1008), Desired::OrBits(PS_SCHEDULER_BITS)), None);
+    assert_eq!(next_dword(None, Desired::OrBits(BIT)), Some(BIT));
+    assert_eq!(next_dword(Some(BIT), Desired::OrBits(BIT)), None);
+}
+
+#[test]
+fn apply_settings_persists_shader_heap_independently_and_keeps_scheduler_pair_atomic() {
+    // 1. If the second scheduler setting fails, shader heap was already saved
+    //    and the half-written scheduler pair is NOT saved.
+    let mut saves = 0u32;
+    let err = match apply_settings(
+        true,
+        true,
+        |id, desired| match id {
+            SETTING => Ok(SettingUpdate { id, before: None, now: BIT, changed: true }),
+            PS_SCHEDULER_FLAGS => {
+                assert_eq!(desired, Desired::OrBits(PS_SCHEDULER_BITS));
+                Ok(SettingUpdate { id, before: None, now: PS_SCHEDULER_BITS, changed: true })
+            }
+            PS_SCHEDULER_MAX_THREADS => {
+                assert_eq!(desired, Desired::Exact(PS_SCHEDULER_ZERO_THREADS));
+                Err(Refused { why: format!("NvAPI_DRS_SetSetting({id:#010x}): status -1"), status: -1 })
+            }
+            _ => unreachable!(),
+        },
+        || {
+            saves += 1;
+            Ok(())
+        },
+    ) {
+        Ok(_) => panic!("expected scheduler failure"),
+        Err(err) => err,
+    };
+    assert_eq!(saves, 1, "heap saved once; partial scheduler pair not saved");
+    assert_eq!(err.status, -1);
+    assert!(err.why.contains("0x00313537"), "{}", err.why);
+    assert!(err.why.contains("was saved"), "{}", err.why);
+
+    // 2. Existing heap set + non-admin refusal on scheduler preserves -137 and performs 0 saves.
+    let mut saves = 0u32;
+    let err = match apply_settings(
+        false,
+        true,
+        |id, _| match id {
+            SETTING => Ok(SettingUpdate { id, before: Some(BIT), now: BIT, changed: false }),
+            PS_SCHEDULER_FLAGS => Err(Refused {
+                why: format!("NvAPI_DRS_SetSetting({id:#010x}): status {INVALID_USER_PRIVILEGE}"),
+                status: INVALID_USER_PRIVILEGE,
+            }),
+            _ => unreachable!(),
+        },
+        || {
+            saves += 1;
+            Ok(())
+        },
+    ) {
+        Ok(_) => panic!("expected privilege refusal"),
+        Err(err) => err,
+    };
+    assert_eq!(saves, 0);
+    assert_eq!(err.status, INVALID_USER_PRIVILEGE);
+    assert!(err.why.contains("0x00313536"), "{}", err.why);
+    assert!(err.why.contains("already set"), "{}", err.why);
+
+    // 3. All settings already satisfied performs zero saves.
+    let mut saves = 0u32;
+    let done = apply_settings(
+        false,
+        true,
+        |id, _| match id {
+            SETTING => Ok(SettingUpdate { id, before: Some(BIT), now: BIT, changed: false }),
+            PS_SCHEDULER_FLAGS => {
+                Ok(SettingUpdate { id, before: Some(PS_SCHEDULER_BITS), now: PS_SCHEDULER_BITS, changed: false })
+            }
+            PS_SCHEDULER_MAX_THREADS => Ok(SettingUpdate { id, before: Some(0), now: 0, changed: false }),
+            _ => unreachable!(),
+        },
+        || {
+            saves += 1;
+            Ok(())
+        },
+    )
+    .expect("already set");
+    assert_eq!(saves, 0);
+    assert!(!done.any_written());
+
+    // 4. Opt-out skips both scheduler settings and only saves heap if needed.
+    let mut saves = 0u32;
+    let done = apply_settings(
+        false,
+        false,
+        |id, _| {
+            assert_eq!(id, SETTING);
+            Ok(SettingUpdate { id, before: None, now: BIT, changed: true })
+        },
+        || {
+            saves += 1;
+            Ok(())
+        },
+    )
+    .expect("opt-out succeeds");
+    assert_eq!(saves, 1);
+    assert!(done.extras.is_empty());
+    assert!(done.any_written());
+}
+
+fn format_extras(extras: &[SettingUpdate]) -> String {
+    extras
+        .iter()
+        .map(|u| {
+            if u.changed {
+                match u.before {
+                    Some(b) => format!("{:#010x}: {b:#010x} -> {:#010x}", u.id, u.now),
+                    None => format!("{:#010x}: <unset> -> {:#010x}", u.id, u.now),
+                }
+            } else {
+                format!("{:#010x} = {:#010x}", u.id, u.now)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Before the host device is made: the settings are in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
 pub(crate) fn apply() {
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
-        Outcome::Set(now) => {
-            tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
+        Outcome::Set { value, extras } => {
+            let extra = format_extras(&extras);
+            tracing::info!(
+                %setting,
+                value = format_args!("{value:#010x}"),
+                extra = %extra,
+                "NVIDIA driver profile: driver settings are set"
+            );
         }
-        Outcome::Written(Done { added, before, now }) => tracing::info!(
-            %setting,
-            before = format_args!("{before:#010x}"),
-            now = format_args!("{now:#010x}"),
-            program_added_to_profile = added.then_some(PROFILE),
-            "NVIDIA driver profile: the shader heap setting was written for this program; the driver may have read \
-             the profile before this, the next start has it for certain"
-        ),
+        Outcome::Written(Done { added, before, now, extras }) => {
+            let extra = format_extras(&extras);
+            tracing::info!(
+                %setting,
+                before = format_args!("{before:#010x}"),
+                now = format_args!("{now:#010x}"),
+                extra = %extra,
+                program_added_to_profile = added.then_some(PROFILE),
+                "NVIDIA driver profile: driver settings were written for this program; the driver may have read \
+                 the profile before this, the next start has it for certain"
+            );
+        }
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
             bit = format_args!("{BIT:#010x}"),
+            ps_spec = disable_ps_spec(),
+            ps_flags = format_args!("{PS_SCHEDULER_FLAGS:#010x}|{PS_SCHEDULER_BITS:#010x}"),
+            ps_threads = format_args!("{PS_SCHEDULER_MAX_THREADS:#010x}=0"),
             why,
-            "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
-             it by hand in this program's profile (NVIDIA Profile Inspector)"
+            "NVIDIA driver profile: one or more driver settings are not set, and writing them needs administrator rights: \
+             run `vodka nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
+             them by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
             bit = format_args!("{BIT:#010x}"),
             why,
-            "NVIDIA driver profile: the shader heap setting could not be written; set it by hand in this program's \
+            "NVIDIA driver profile: driver settings could not be written; set them by hand in this program's \
              profile (NVIDIA Profile Inspector)"
         ),
     }
 }
 
 /// `larp nvprofile`: [`ensure`], said in one line on standard output. The
-/// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
+/// exit code: 0 the settings are set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).
 pub fn command() -> i32 {
@@ -415,24 +695,35 @@ pub fn command() -> i32 {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
         }
-        Outcome::Set(now) => {
-            println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
+        Outcome::Set { value, extras } => {
+            let extra = format_extras(&extras);
+            if extra.is_empty() {
+                println!("NVIDIA driver profile: driver settings are set for {path} ({SETTING:#010x} = {value:#010x})");
+            } else {
+                println!(
+                    "NVIDIA driver profile: driver settings are set for {path} ({SETTING:#010x} = {value:#010x}, {extra})"
+                );
+            }
             0
         }
-        Outcome::Written(Done { added, before, now }) => {
+        Outcome::Written(Done { added, before, now, extras }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
-            println!(
-                "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
-                 {before:#010x} -> {now:#010x})"
-            );
+            let heap_str = if before == now {
+                format!("{SETTING:#010x} = {now:#010x}")
+            } else {
+                format!("{SETTING:#010x}: {before:#010x} -> {now:#010x}")
+            };
+            let extra = format_extras(&extras);
+            let extra_str = if extra.is_empty() { String::new() } else { format!(", {extra}") };
+            println!("NVIDIA driver profile: driver settings written for {path}{profile} ({heap_str}{extra_str})");
             0
         }
         Outcome::Refused { why, needs_administrator } => {
             if needs_administrator {
-                println!("NVIDIA driver profile: writing the shader heap setting needs administrator rights ({why})");
+                println!("NVIDIA driver profile: writing driver settings needs administrator rights ({why})");
                 2
             } else {
-                println!("NVIDIA driver profile: the shader heap setting could not be written ({why})");
+                println!("NVIDIA driver profile: driver settings could not be written ({why})");
                 1
             }
         }

@@ -42,6 +42,8 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// Tighter slack for VRAM slabs on tight-budget cards (1.5x live + 32 MiB).
+const SLACK_TIGHT: u64 = 32 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -91,13 +93,17 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+/// `live` bytes of copies alive and `kept` bytes of heaps kept. On a
+/// tight-budget card's VRAM pool (`tight = true`), cap slab overhead to
+/// `1.5 * live + SLACK_TIGHT` so long-lived small copies pin fewer 16 MiB slabs.
+fn may_grow_for(live: u64, kept: u64, size: u64, tight: bool) -> bool {
+    let next_live = live.saturating_add(size);
+    let cap = if tight {
+        next_live.saturating_add(next_live / 2).saturating_add(SLACK_TIGHT)
+    } else {
+        next_live.saturating_mul(2).saturating_add(SLACK)
+    };
+    kept.saturating_add(HEAP) <= cap
 }
 
 /// The heap placed in now, and its next free offset.
@@ -124,13 +130,13 @@ struct Placing<H> {
 impl<H: Clone> Slabs<H> {
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, make).placed
+        self.place_with_gone(size, false, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_with_gone(&mut self, size: u64, tight: bool, make: impl FnOnce() -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -152,7 +158,7 @@ impl<H: Clone> Slabs<H> {
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow_for(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, tight) {
             return out;
         }
         let Some((at, end)) = fit(0, bytes) else { return out };
@@ -192,19 +198,20 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+    place_owned(&SLABS, size, enabled(), crate::cardmem::tight_budget(), || make(false))
 }
 
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
     enabled: bool,
+    tight: bool,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
     if !enabled {
         return None;
     }
-    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
+    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, tight, make);
     drop(out.gone);
     out.placed
 }
@@ -218,7 +225,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, || make(true))?
+        place_owned(&SHARED, size, true, false, || make(true))?
     } else {
         place(size)?
     };
@@ -248,6 +255,15 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
 
 fn make(shared: bool) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
+    // A card-side heap is new VRAM: reserve its 16 MiB against the active
+    // cardmem sample so multiple slabs in one frame cannot bypass `target()`,
+    // automatically rolling back if `CreateHeap` fails. Shared RAM slabs do
+    // not consume card VRAM. (skuza-oss/vodka #975.)
+    let reservation = if shared {
+        None
+    } else {
+        Some(crate::cardmem::reserve_card_slab(HEAP)?)
+    };
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -265,6 +281,9 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
         });
         return None;
     };
+    if let Some(res) = reservation {
+        res.commit();
+    }
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
@@ -303,9 +322,9 @@ mod tests {
             let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
             let released = Arc::new(AtomicU64::new(0));
             let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
-            drop(place_owned(&slabs, ALIGN, true, || Some(make())).unwrap());
+            drop(place_owned(&slabs, ALIGN, true, false, || Some(make())).unwrap());
             slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-            let next = place_owned(&slabs, ALIGN, true, || grow.then(make));
+            let next = place_owned(&slabs, ALIGN, true, false, || grow.then(make));
             assert_eq!(released.load(Relaxed), 1);
             assert_eq!(next.is_some(), grow);
             assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
@@ -318,11 +337,11 @@ mod tests {
     fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
         let c = counts();
         let slabs = Mutex::new(Slabs { counts: c, now: None });
-        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        let old = place_owned(&slabs, ALIGN, true, false, || Some(1)).unwrap();
         slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
+        assert!(place_owned(&slabs, ALIGN, true, false, || None).is_none());
         assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
-        let new = place_owned(&slabs, ALIGN, true, || Some(2)).unwrap();
+        let new = place_owned(&slabs, ALIGN, true, false, || Some(2)).unwrap();
         assert_eq!((new.0, new.1), (2, 0));
         assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
         drop(old);
@@ -333,11 +352,11 @@ mod tests {
     fn disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range() {
         let c = counts();
         let slabs = Mutex::new(Slabs { counts: c, now: None });
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
-        let a = place_owned(&slabs, ALIGN, true, || Some(1u32)).unwrap();
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        let b = place_owned(&slabs, ALIGN, true, || unreachable!()).unwrap();
+        assert!(place_owned(&slabs, ALIGN, false, false, || unreachable!()).is_none());
+        assert!(place_owned(&slabs, ALIGN, true, false, || None).is_none());
+        let a = place_owned(&slabs, ALIGN, true, false, || Some(1u32)).unwrap();
+        assert!(place_owned(&slabs, ALIGN, false, false, || unreachable!()).is_none());
+        let b = place_owned(&slabs, ALIGN, true, false, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (2 * ALIGN, HEAP));
     }
@@ -456,6 +475,17 @@ mod tests {
     fn staggered_lifetimes_stay_within_the_bound() {
         let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
         assert_eq!(placed + committed, 200_000);
+    }
+
+    #[test]
+    fn tight_budget_caps_vram_slab_overhead_more_aggressively() {
+        let live = 64 << 20;
+        // Normal budget allows up to 2x live + 64 MiB = 192 MiB.
+        assert!(may_grow_for(live, 176 << 20, 0, false));
+        assert!(!may_grow_for(live, 192 << 20, 0, false));
+        // Tight budget allows up to 1.5x live + 32 MiB = 128 MiB.
+        assert!(may_grow_for(live, 112 << 20, 0, true));
+        assert!(!may_grow_for(live, 128 << 20, 0, true));
     }
 
     /// One copy in seven kept for good pins every heap: past the bound the

@@ -217,10 +217,10 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
 }
 
 pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
-    let title = "NVIDIA shader cache profile";
+    let title = "NVIDIA driver profile";
     match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The active NVIDIA driver profile settings are applied for vodka.exe."),
+        Some(2) => Check::new("nvprofile", title, Status::Warn, "One or more NVIDIA driver profile settings for vodka.exe are not applied yet.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     }
@@ -572,7 +572,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 bail!(reason);
             }
             if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied.".into())
+                Ok("NVIDIA driver profile applied.".into())
             } else {
                 bail!(
                     "The NVIDIA profile was not applied (administrator approval canceled or failed)."

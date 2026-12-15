@@ -76,6 +76,10 @@ pub(crate) fn note(copy: &Arc<Shadow>) {
     }
 }
 
+fn prune_spills_in<T>(spills: &mut Vec<Weak<T>>, eligible: impl Fn(&T) -> bool) {
+    spills.retain(|weak| weak.upgrade().is_some_and(|copy| eligible(&copy)));
+}
+
 /// Called under the submission lock before planning any new flight.
 pub(crate) fn mover() {
     if !enabled() {
@@ -84,6 +88,31 @@ pub(crate) fn mover() {
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST.swap(frame, Relaxed) == frame {
+        return;
+    }
+
+    // Past the target, cold card copies give VRAM back instead of promoting
+    // more into it: prune dead/ineligible spill entries first (outside
+    // `demote_cold` so `placeline::note` never nests `SPILLS`), then demote
+    // up to a frame's worth of idle read-only shadows to system RAM (they
+    // re-promote through the spill path when asked for again with room).
+    // (Adapted from skuza-oss/vodka #975.)
+    if let Some(f) = super::figures()
+        && f.used > f.target()
+    {
+        {
+            let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
+            prune_spills_in(&mut spills, |copy| copy.place.eligible());
+        }
+        let (idle_ms, idle_frames) = if f.used > f.budget { (2_000, 30) } else { (5_000, 60) };
+        let demoted = crate::shadow::demote_cold(PER_FRAME, idle_ms, idle_frames);
+        if demoted != 0 {
+            tracing::debug!(
+                frame,
+                mib = (demoted as f64) / ((1 << 20) as f64),
+                "card memory: demoted cold shadows to system RAM"
+            );
+        }
         return;
     }
 
@@ -382,5 +411,22 @@ mod tests {
         mark.asked(Who::Index);
         assert!(!mark.recent(frame));
         assert!(!mark.eligible());
+    }
+
+    #[test]
+    fn prune_spills_drops_dead_and_ineligible_entries_while_over_target() {
+        let dead = Arc::new(Mark(AtomicU64::new(SPILLED)));
+        let live_eligible = Arc::new(Mark(AtomicU64::new(SPILLED)));
+        let live_ineligible = Arc::new(Mark(AtomicU64::new(SPILLED)));
+        live_ineligible.wrote();
+        let mut spills = vec![
+            Arc::downgrade(&dead),
+            Arc::downgrade(&live_eligible),
+            Arc::downgrade(&live_ineligible),
+        ];
+        drop(dead);
+        prune_spills_in(&mut spills, Mark::eligible);
+        assert_eq!(spills.len(), 1);
+        assert!(spills[0].upgrade().is_some_and(|m| Arc::ptr_eq(&m, &live_eligible)));
     }
 }

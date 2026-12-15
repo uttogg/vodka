@@ -57,12 +57,12 @@ pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
         return;
     };
     if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
+        output.message("Applying NVIDIA driver profile (UAC prompt)…");
+        output.note("NVIDIA driver profile settings need one-time administrator approval.");
         if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
+            output.note("NVIDIA driver profile settings applied.");
         } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+            output.note("Skipped NVIDIA driver profile settings (elevation canceled or failed); continuing launch.");
         }
     }
 }
