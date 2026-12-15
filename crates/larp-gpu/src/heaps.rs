@@ -112,12 +112,26 @@ const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
 /// (LarpCity PR #5691.)
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
+/// 6 GB class cards (`< 7 GiB` dedicated VRAM): halve `Kind::Card` buffer heaps
+/// to 32 MiB (`== MOST`) so stranded free space in DEFAULT buffer heaps drops
+/// sharply without shrinking PC-RAM upload heaps on 32 GB hosts.
+const ULTRA_SMALL_CARD_HEAP: u64 = 32 << 20;
+const ULTRA_SMALL_CARD: u64 = 7 << 30;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
 /// (LarpCity PR #5691.)
 fn heap_size_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+}
+
+/// The `Kind::Card` VRAM buffer heap size for a card of `dedicated` bytes.
+fn card_heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < ULTRA_SMALL_CARD {
+        ULTRA_SMALL_CARD_HEAP
+    } else {
+        heap_size_for(dedicated)
+    }
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
@@ -130,6 +144,26 @@ fn heap_size() -> u64 {
     // Before the host is made the default, not kept: each heap keeps its own size.
     let Some(host) = crate::host::host() else { return HEAP };
     *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
+}
+
+/// The `Kind::Card` VRAM buffer heaps' size for the run.
+fn card_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return HEAP };
+    *SIZE.get_or_init(|| {
+        let size = card_heap_size_for(host.adapter_memory());
+        if size == ULTRA_SMALL_CARD_HEAP {
+            tracing::info!(
+                heap_mb = size >> 20,
+                dedicated_mb = host.adapter_memory() >> 20,
+                "placed buffer heaps: using 32 MiB DEFAULT card heaps for <=6 GB VRAM (LARP_CARD_HEAP_MB overrides)"
+            );
+        }
+        size
+    })
 }
 
 // Isolate the buffer part of iguessrob's LarpCity #4574, following Fr4nzz's
@@ -168,7 +202,7 @@ fn heap_size_of(kind: Kind) -> u64 {
     } else {
         None
     };
-    selected_heap_size(kind, heap_size, card)
+    selected_heap_size(kind, || if kind == Kind::Card { card_heap_size() } else { heap_size() }, card)
 }
 
 impl Kind {
@@ -477,6 +511,7 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     let worker = REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(REAPER_QUEUE);
         std::thread::Builder::new().name("larp-heap-release".into()).spawn(move || {
+            crate::host::background_thread(true);
             // SAFETY: lowers only this background reaper thread's priority so
             // WDDM teardown never preempts title or list-translator threads.
             unsafe {
@@ -723,18 +758,26 @@ pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
     let now = crate::host::now_ms();
-    let released = CARD_KINDS.map(|kind| {
+    let over = f.over_budget();
+    let mut released = Vec::new();
+    for kind in CARD_KINDS {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        let spare = pool.heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
-            .and_then(Option::take);
-        (kind, spare)
-    });
+        for slot in &mut pool.heaps {
+            if slot.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms))
+                && let Some(spare) = slot.take()
+            {
+                released.push((kind, spare));
+                if !over {
+                    break;
+                }
+            }
+        }
+    }
     // This sweep only runs at or above target. Reclaim before returning,
     // even if the next memory sample would allow deferral again.
     for (kind, spare) in released {
-        release(kind, spare);
+        release(kind, Some(spare));
     }
 }
 
@@ -1054,6 +1097,18 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn six_gb_cards_use_32_mib_default_vram_heaps_while_keeping_pc_heaps_64_mib() {
+        const _: () = assert!(ULTRA_SMALL_CARD_HEAP >= MOST && ULTRA_SMALL_CARD_HEAP % STEP == 0);
+        assert_eq!(card_heap_size_for(6 << 30), ULTRA_SMALL_CARD_HEAP);
+        assert_eq!(card_heap_size_for(6144 << 20), ULTRA_SMALL_CARD_HEAP);
+        assert_eq!(card_heap_size_for(8 << 30), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_size_for(12 << 30), HEAP);
+        assert_eq!(card_heap_size_for(0), HEAP);
+        // PC-RAM heaps stay 64 MiB on 6 GB cards so 32 GB upload pools do not shrink.
+        assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
     }
 }
 

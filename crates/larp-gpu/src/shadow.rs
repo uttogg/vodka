@@ -275,6 +275,49 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// Budget cutoff for 6 GB class cards (Windows DXGI budget ~5.0–5.4 GiB vs
+/// ~7.0–7.2 GiB on 8 GB cards).
+const SMALL_BUDGET_UNDER: u64 = 6656 << 20;
+/// Tighter default copy cap on `< 6.5 GiB` budgets (RTX 3060 6 GB, etc.):
+/// prevents `Copies` from grabbing 850–1,090 MiB before streamed textures load;
+/// excess copies stay in 32 GB DDR5 system RAM over PCIe 4.0.
+const CARD_MOST_SMALL: u64 = 384 << 20;
+
+fn card_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+    {
+        return mb.saturating_mul(1 << 20);
+    }
+    if budget.is_some_and(|b| b != 0 && b < SMALL_BUDGET_UNDER) {
+        CARD_MOST_SMALL
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&most) = MOST.get() {
+        return most;
+    }
+    let override_mb = std::env::var("LARP_SHADOW_CARD_MB").ok();
+    let figures = crate::cardmem::figures();
+    if override_mb.is_none() && figures.is_none() {
+        return CARD_MOST;
+    }
+    *MOST.get_or_init(|| {
+        let cap = card_most_for(override_mb.as_deref(), figures.map(|f| f.budget));
+        if cap != CARD_MOST {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                default_mb = CARD_MOST >> 20,
+                "shadow copies: card copy cap adjusted (LARP_SHADOW_CARD_MB overrides)"
+            );
+        }
+        cap
+    })
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -323,7 +366,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -372,6 +415,45 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Tighter default mapped-window VRAM cap on `< 6.5 GiB` budgets: keeps loose
+/// windows from consuming gigabytes of a 6 GB card's BAR1/VRAM budget.
+const WINDOW_MAPPED_MOST_SMALL: u64 = 256 << 20;
+
+fn window_mapped_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+    {
+        return mb.saturating_mul(1 << 20);
+    }
+    if budget.is_some_and(|b| b != 0 && b < SMALL_BUDGET_UNDER) {
+        WINDOW_MAPPED_MOST_SMALL
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
+
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&most) = MOST.get() {
+        return most;
+    }
+    let override_mb = std::env::var("LARP_SHADOW_MAPPED_MB").ok();
+    let figures = crate::cardmem::figures();
+    if override_mb.is_none() && figures.is_none() {
+        return WINDOW_MAPPED_MOST;
+    }
+    *MOST.get_or_init(|| {
+        let cap = window_mapped_most_for(override_mb.as_deref(), figures.map(|f| f.budget));
+        if cap != WINDOW_MAPPED_MOST {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                default_mb = WINDOW_MAPPED_MOST >> 20,
+                "shadow windows: card-mapped window cap adjusted (LARP_SHADOW_MAPPED_MB overrides)"
+            );
+        }
+        cap
+    })
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -435,7 +517,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -6161,12 +6243,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
             return false;
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -7526,5 +7608,27 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn six_gb_budget_caps_shadow_card_and_mapped_windows_with_env_overrides() {
+        use super::{
+            CARD_MOST, CARD_MOST_SMALL, WINDOW_MAPPED_MOST, WINDOW_MAPPED_MOST_SMALL, card_most_for,
+            window_mapped_most_for,
+        };
+        const MIB: u64 = 1 << 20;
+        // RTX 3060 Laptop 6 GB (~5226 MiB DXGI budget).
+        assert_eq!(card_most_for(None, Some(5226 * MIB)), CARD_MOST_SMALL);
+        assert_eq!(window_mapped_most_for(None, Some(5226 * MIB)), WINDOW_MAPPED_MOST_SMALL);
+        // 8 GB card (~7270 MiB DXGI budget) and larger keep upstream defaults.
+        assert_eq!(card_most_for(None, Some(7270 * MIB)), CARD_MOST);
+        assert_eq!(window_mapped_most_for(None, Some(7270 * MIB)), WINDOW_MAPPED_MOST);
+        assert_eq!(card_most_for(None, None), CARD_MOST);
+        assert_eq!(window_mapped_most_for(None, Some(0)), WINDOW_MAPPED_MOST);
+        // Explicit overrides take precedence.
+        assert_eq!(card_most_for(Some("512"), Some(5226 * MIB)), 512 * MIB);
+        assert_eq!(card_most_for(Some("0"), Some(16 << 30)), 0);
+        assert_eq!(window_mapped_most_for(Some("128"), Some(5226 * MIB)), 128 * MIB);
+        assert_eq!(window_mapped_most_for(Some("bad"), Some(5226 * MIB)), WINDOW_MAPPED_MOST_SMALL);
     }
 }

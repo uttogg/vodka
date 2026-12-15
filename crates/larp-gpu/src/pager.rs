@@ -423,6 +423,12 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+/// Physical VRAM cutoff for 6 GB class GPUs (`< 7 GiB` dedicated): leave extra
+/// headroom for fixed pools (`Geometry`, `Textures`, `AliasPool`, `RayTracing`,
+/// `Copies`) so the streamed category budget stays inside a 5.0–5.4 GiB DXGI
+/// process budget without sitting permanently at pressure level 4.
+const SIX_GB_PHYSICAL_UNDER: u64 = 7 << 30;
+
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
     if asked != 0 {
         return asked;
@@ -430,12 +436,16 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let effective = process_budget.min(physical);
+    let third = (effective / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
     if physical >= (10 << 30) {
         return 0;
+    }
+    if physical < SIX_GB_PHYSICAL_UNDER {
+        return ((effective.saturating_mul(26)) / 100) & !0xFFFF;
     }
     third
 }
@@ -2373,6 +2383,17 @@ mod tests {
         assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
         assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0, true), 0);
+    }
+
+    #[test]
+    fn auto_category_target_tightens_streamed_budget_on_six_gb_cards() {
+        const MIB: u64 = 1 << 20;
+        // RTX 3060 Laptop 6 GB: 5226 MiB process budget, 6144 MiB physical -> 26% (~1358 MiB).
+        let target = auto_category_target(0, 5226 * MIB, 6 << 30, false);
+        assert_eq!(target, ((5226 * MIB * 26) / 100) & !0xFFFF);
+        assert_eq!(target >> 20, 1358);
+        // Explicit --stream-budget still overrides on 6 GB cards.
+        assert_eq!(auto_category_target(1600 * MIB, 5226 * MIB, 6 << 30, false), 1600 * MIB);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

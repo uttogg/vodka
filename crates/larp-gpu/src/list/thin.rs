@@ -1294,36 +1294,88 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn fast_cores_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-            Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinCoresMode {
+    All,
+    Fast,
+    Ecores,
+}
+
+impl ThinCoresMode {
+    fn resolve(asked: Option<&str>, frame_threads: usize, bg_ecores: usize) -> Self {
+        let auto = || if frame_threads <= 8 && bg_ecores >= 4 { Self::Ecores } else { Self::All };
+        match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "fast" | "pcores") => Self::Fast,
+            Some("0" | "off" | "all") => Self::All,
+            Some("ecores" | "e") => {
+                if bg_ecores >= 4 { Self::Ecores } else { Self::All }
+            }
+            None | Some("" | "auto") => auto(),
+            Some(other) => {
+                tracing::warn!("deferred lists: LARP_THIN_CORES={other} is unrecognized; using auto");
+                auto()
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Fast => "fast",
+            Self::Ecores => "ecores",
+        }
+    }
+}
+
+fn core_mode() -> ThinCoresMode {
+    static MODE: OnceLock<ThinCoresMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        ThinCoresMode::resolve(
+            std::env::var("LARP_THIN_CORES").ok().as_deref(),
+            crate::host::effective_frame_threads(),
+            crate::host::background_ecores(),
         )
     })
 }
 
-fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
+fn threads_for(
+    explicit: Option<usize>,
+    mode: ThinCoresMode,
+    frame_threads: usize,
+    bg_ecores: usize,
+    total_cpus: usize,
+) -> usize {
+    if let Some(n) = explicit
         && n >= 1
     {
         return n.min(MOST_THREADS);
     }
-    // When pinned to fast/P-cores, size against the bound pool so hybrid CPUs
-    // (e.g. 6P+8E = 12 bound P-threads) do not oversubscribe their P-cores.
-    let cpus = if fast_cores_enabled() {
-        crate::host::effective_frame_threads()
-    } else {
-        std::thread::available_parallelism().map_or(8, |n| n.get())
-    };
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    match mode {
+        // When pinned to fast/P-cores, size against the bound pool so hybrid CPUs
+        // do not oversubscribe their P-cores.
+        ThinCoresMode::Fast => (frame_threads / 2).clamp(2, 8),
+        // When softly steered onto E-cores on a narrow-P-core hybrid CPU (e.g.
+        // 6P SMT-off + 8E), match the E-core pool (up to 8) so every active
+        // subrender list translates concurrently off the P-cores.
+        ThinCoresMode::Ecores => bg_ecores.clamp(2, 8),
+        // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): half logical
+        // cores (6 on 12T, 8 on 16T+) keeps title and translator threads off each other.
+        ThinCoresMode::All => (total_cpus / 2).clamp(2, 8),
+    }
+}
+
+fn threads() -> usize {
+    let explicit = std::env::var("LARP_THIN_THREADS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok());
+    let total = std::thread::available_parallelism().map_or(8, |n| n.get());
+    threads_for(
+        explicit,
+        core_mode(),
+        crate::host::effective_frame_threads(),
+        crate::host::background_ecores(),
+        total,
+    )
 }
 
 #[cfg(test)]
@@ -1338,15 +1390,17 @@ pub(super) fn priority() -> i32 {
 fn start() {
     let n = threads();
     let prio_mode = priority_mode();
-    let fast_cores = fast_cores_enabled();
+    let cores = core_mode();
     let by_size = largest_first();
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
-            if fast_cores {
-                crate::host::frame_thread();
+            match cores {
+                ThinCoresMode::Fast => crate::host::frame_thread(),
+                ThinCoresMode::Ecores => crate::host::translator_thread(),
+                ThinCoresMode::All => {}
             }
             if prio_mode.disable_throttling() {
                 crate::host::disable_thread_power_throttling();
@@ -1408,7 +1462,7 @@ fn start() {
         largest_first = by_size,
         priority = prio_mode.label(),
         disable_throttling = prio_mode.disable_throttling(),
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = cores.label(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -3147,6 +3201,27 @@ mod scheduler_tests {
         assert!(front.words.is_empty());
         assert_eq!(front.words.capacity(), 0);
         assert!(recording.remaining_work() > 0);
+    }
+
+    #[test]
+    fn hybrid_thin_core_mode_steers_narrow_pcore_hosts_onto_ecores_with_overrides() {
+        use super::{ThinCoresMode, threads_for};
+        // 6P/6T SMT-off + 8E (i7-12700H): auto picks Ecores and 8 translators.
+        assert_eq!(ThinCoresMode::resolve(None, 6, 8), ThinCoresMode::Ecores);
+        assert_eq!(ThinCoresMode::resolve(Some("auto"), 6, 8), ThinCoresMode::Ecores);
+        assert_eq!(threads_for(None, ThinCoresMode::Ecores, 6, 8, 14), 8);
+        // 6P/12T SMT-on + 8E: auto stays All (half of 20 = 8).
+        assert_eq!(ThinCoresMode::resolve(None, 12, 8), ThinCoresMode::All);
+        assert_eq!(threads_for(None, ThinCoresMode::All, 12, 8, 20), 8);
+        // Non-hybrid 6C/12T: auto stays All (6 translators).
+        assert_eq!(ThinCoresMode::resolve(None, 12, 0), ThinCoresMode::All);
+        assert_eq!(threads_for(None, ThinCoresMode::All, 12, 0, 12), 6);
+        // Explicit overrides.
+        assert_eq!(ThinCoresMode::resolve(Some("all"), 6, 8), ThinCoresMode::All);
+        assert_eq!(ThinCoresMode::resolve(Some("fast"), 6, 8), ThinCoresMode::Fast);
+        assert_eq!(ThinCoresMode::resolve(Some("ecores"), 12, 8), ThinCoresMode::Ecores);
+        assert_eq!(ThinCoresMode::resolve(Some("ecores"), 12, 0), ThinCoresMode::All);
+        assert_eq!(threads_for(Some(4), ThinCoresMode::Ecores, 6, 8, 14), 4);
     }
 }
 

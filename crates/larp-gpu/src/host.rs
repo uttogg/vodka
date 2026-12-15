@@ -1711,7 +1711,9 @@ pub fn on_frame_thread(start: fn()) {
 }
 
 static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+static ON_TRANSLATOR_THREAD: OnceLock<fn()> = OnceLock::new();
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BACKGROUND_ECORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // Scheduling and hitch counters adapted from recompdev/tequila v0.1.0
 // (GPL-3.0). Keep the callbacks here so the GPU crate stays independent of HLE.
@@ -1721,9 +1723,20 @@ pub fn on_background_thread(bind: fn(bool)) {
     let _ = ON_BACKGROUND_THREAD.set(bind);
 }
 
+/// Sets what deferred command-list translator threads call to softly prefer
+/// E-cores on hybrid CPUs while still allowing overflow onto idle P-cores.
+pub fn on_translator_thread(start: fn()) {
+    let _ = ON_TRANSLATOR_THREAD.set(start);
+}
+
 /// Records the number of logical processors bound to title/frame threads.
 pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
+}
+
+/// Records the number of spare E-cores available for background/translator offload.
+pub fn set_background_ecores(count: usize) {
+    BACKGROUND_ECORES.store(count, Ordering::Relaxed);
 }
 
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
@@ -1737,11 +1750,25 @@ pub(crate) fn effective_frame_threads() -> usize {
     }
 }
 
+/// Number of non-frame E-cores reported by `larp-hle::modules::placement` (0 on
+/// non-hybrid hosts or when `LARP_BG_ECORES=0`).
+pub(crate) fn background_ecores() -> usize {
+    BACKGROUND_ECORES.load(Ordering::Relaxed)
+}
+
 /// Binds (`ecores_only = true`) or unbinds (`false`) the current background
 /// worker thread onto non-frame cores (E-cores on Intel hybrid CPUs).
 pub(crate) fn background_thread(ecores_only: bool) {
     if let Some(bind) = ON_BACKGROUND_THREAD.get() {
         bind(ecores_only);
+    }
+}
+
+/// Applies soft E-core preference (`SetThreadSelectedCpuSets`) to the current
+/// deferred command-list translator thread when running on a hybrid CPU.
+pub(crate) fn translator_thread() {
+    if let Some(start) = ON_TRANSLATOR_THREAD.get() {
+        start();
     }
 }
 

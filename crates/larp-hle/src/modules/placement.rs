@@ -266,11 +266,166 @@ pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
+        let bg_count = background_ecores_count();
+        larp_gpu::set_background_ecores(bg_count);
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
+            larp_gpu::on_translator_thread(prefer_translator_ecores);
         }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+}
+
+/// Policy for `LARP_HYBRID_SOFT_PCORES`: whether narrow P-core hybrid pools
+/// (such as 6P/6T SMT-off + 8E Alder Lake) use Windows 10/11 soft CpuSet
+/// preference (`SetThreadSelectedCpuSets`) instead of hard affinity, letting
+/// Windows Thread Director keep hot title/render threads on P-cores while
+/// overflowing excess runnable threads onto shared-L3 E-cores rather than
+/// starving in the P-core ready queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoftPcoreMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl SoftPcoreMode {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true") => Self::On,
+            Some("0" | "off" | "false" | "hard") => Self::Off,
+            None | Some("" | "auto") => Self::Auto,
+            Some(other) => {
+                tracing::warn!("thread placement: LARP_HYBRID_SOFT_PCORES={other} is unrecognized; using auto");
+                Self::Auto
+            }
+        }
+    }
+}
+
+fn should_use_soft_pcores(bound_count: u32, spare_count: u32, mode: SoftPcoreMode) -> bool {
+    match mode {
+        SoftPcoreMode::On => bound_count > 0 && spare_count > 0,
+        SoftPcoreMode::Off => false,
+        // Hard-pinning ~20+ title & frame threads onto <=8 logical P-cores
+        // (e.g. 6P/6T SMT-off + 8E) causes severe P-core ready-queue starvation
+        // while >=4 physical E-cores on the same L3 sit idle.
+        SoftPcoreMode::Auto => bound_count > 0 && bound_count <= 8 && spare_count >= 4,
+    }
+}
+
+fn soft_pcore_mode() -> SoftPcoreMode {
+    static MODE: OnceLock<SoftPcoreMode> = OnceLock::new();
+    *MODE.get_or_init(|| SoftPcoreMode::parse(std::env::var("LARP_HYBRID_SOFT_PCORES").ok().as_deref()))
+}
+
+/// Parses `SYSTEM_CPU_SET_INFORMATION` entries into `(logical_processor_index, id)`
+/// pairs for processor group 0.
+fn parse_cpu_sets(bytes: &[u8]) -> Vec<(u8, u32)> {
+    const TYPE_CPU_SET: u32 = 0;
+    const MIN_ENTRY: usize = 16;
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = word(bytes, at, 4) as usize;
+        if size < MIN_ENTRY || at + size > bytes.len() {
+            break;
+        }
+        let kind = word(bytes, at + 4, 4) as u32;
+        if kind == TYPE_CPU_SET {
+            let id = word(bytes, at + 8, 4) as u32;
+            let group = word(bytes, at + 12, 2);
+            let lp = bytes[at + 14];
+            if group == 0 && lp < 64 {
+                out.push((lp, id));
+            }
+        }
+        at += size;
+    }
+    out
+}
+
+/// Maps a group-0 logical processor bitmask to its Windows `CpuSetId` list.
+fn cpu_set_ids_for_mask(sets: &[(u8, u32)], mask: u64) -> Vec<u32> {
+    let mut ids: Vec<(u8, u32)> = sets
+        .iter()
+        .copied()
+        .filter(|&(lp, _)| lp < 64 && (mask >> lp) & 1 == 1)
+        .collect();
+    ids.sort_unstable_by_key(|&(lp, _)| lp);
+    ids.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Queries the host's group-0 `SYSTEM_CPU_SET_INFORMATION` once (`None` on hosts
+/// without `GetSystemCpuSetInformation` or `SetThreadSelectedCpuSets`).
+fn system_cpu_sets() -> &'static [(u8, u32)] {
+    static SETS: OnceLock<Vec<(u8, u32)>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        type GetCpuSetsFn = extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+        let Some(addr) = crate::host::function("kernel32.dll", "GetSystemCpuSetInformation") else {
+            return Vec::new();
+        };
+        // SAFETY: `kernel32.dll!GetSystemCpuSetInformation` has this signature.
+        let query: GetCpuSetsFn = unsafe { std::mem::transmute::<usize, GetCpuSetsFn>(addr) };
+        let mut needed = 0u32;
+        query(std::ptr::null_mut(), 0, &mut needed, std::ptr::null_mut(), 0);
+        if needed == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if query(buf.as_mut_ptr(), needed, &mut needed, std::ptr::null_mut(), 0) == 0 {
+            return Vec::new();
+        }
+        buf.truncate(needed as usize);
+        parse_cpu_sets(&buf)
+    })
+}
+
+/// Applies Windows 10/11 soft `CpuSet` preference (`SetThreadSelectedCpuSets`) to `thread`.
+fn set_thread_selected_cpu_sets(thread: *mut c_void, ids: &[u32]) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    type SetCpuSetsFn = extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(addr) = *FN.get_or_init(|| crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")) else {
+        return false;
+    };
+    // SAFETY: `kernel32.dll!SetThreadSelectedCpuSets` has this signature; `ids` is valid for `ids.len()`.
+    let set: SetCpuSetsFn = unsafe { std::mem::transmute::<usize, SetCpuSetsFn>(addr) };
+    set(thread, ids.as_ptr(), ids.len() as u32) != 0
+}
+
+static PCORE_CPU_SETS: OnceLock<Vec<u32>> = OnceLock::new();
+static ECORE_CPU_SETS: OnceLock<Vec<u32>> = OnceLock::new();
+
+fn pcore_soft_cpu_sets() -> Option<&'static [u32]> {
+    PCORE_CPU_SETS.get().filter(|ids| !ids.is_empty()).map(Vec::as_slice)
+}
+
+fn ecore_soft_cpu_sets() -> Option<&'static [u32]> {
+    ECORE_CPU_SETS.get().filter(|ids| !ids.is_empty()).map(Vec::as_slice)
+}
+
+/// Softly steers deferred command-list translator threads onto E-cores via
+/// `SetThreadSelectedCpuSets`: keeps them off P-cores while title threads are
+/// recording, while still letting Windows overflow boosted translators onto
+/// idle P-cores once submission waits on them.
+pub(crate) fn prefer_translator_ecores() {
+    let Some(ids) = ecore_soft_cpu_sets() else { return };
+    if !set_thread_selected_cpu_sets(current_thread(), ids) {
+        tracing::debug!("thread placement: soft E-core CpuSet request for translator declined");
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        let mask = BACKGROUND_MASK.load(Relaxed);
+        tracing::info!(
+            ecores = listed(mask),
+            count = ids.len(),
+            "thread placement: deferred list translators prefer E-cores via soft CpuSets (overflow to idle P-cores allowed)"
+        );
     }
 }
 
@@ -364,11 +519,29 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    let spare = spare_cores(allowed as u64, fast);
+    BACKGROUND_MASK.store(spare, Relaxed);
+    let sets = system_cpu_sets();
+    if !sets.is_empty() {
+        if spare.count_ones() >= 4 {
+            let eids = cpu_set_ids_for_mask(sets, spare);
+            if !eids.is_empty() {
+                let _ = ECORE_CPU_SETS.set(eids);
+            }
+        }
+        if should_use_soft_pcores(wanted.count_ones(), spare.count_ones(), soft_pcore_mode()) {
+            let pids = cpu_set_ids_for_mask(sets, wanted);
+            if !pids.is_empty() {
+                let _ = PCORE_CPU_SETS.set(pids);
+            }
+        }
+    }
+    let strategy = if pcore_soft_cpu_sets().is_some() { "soft-cpusets" } else { "hard-affinity" };
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
         background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        strategy,
         "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
@@ -385,9 +558,18 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors, if any. On narrow hybrid P-core
+/// pools (`<=8` logical P-cores + `>=4` E-cores, unless `LARP_HYBRID_SOFT_PCORES=0`),
+/// uses soft Windows `SetThreadSelectedCpuSets` so hot threads run on P-cores
+/// while excess runnable threads spill onto shared-L3 E-cores instead of starving.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    if let Some(ids) = pcore_soft_cpu_sets()
+        && set_thread_selected_cpu_sets(thread, ids)
+    {
+        BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+        return;
+    }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -970,5 +1152,68 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn hybrid_soft_pcores_activates_on_narrow_pcore_pools_and_honors_overrides() {
+        use super::{SoftPcoreMode, should_use_soft_pcores};
+        // 6P/6T SMT-off + 8E (i7-12700H): auto enables soft P-core preference.
+        assert!(should_use_soft_pcores(6, 8, SoftPcoreMode::Auto));
+        // 8P/8T SMT-off + 8E: auto enables soft P-core preference.
+        assert!(should_use_soft_pcores(8, 8, SoftPcoreMode::Auto));
+        // 6P/12T SMT-on + 8E: auto keeps hard affinity (12 P-threads fit title pool).
+        assert!(!should_use_soft_pcores(12, 8, SoftPcoreMode::Auto));
+        // Fewer than 4 spare E-cores: stay hard.
+        assert!(!should_use_soft_pcores(6, 2, SoftPcoreMode::Auto));
+        // Explicit overrides.
+        assert!(!should_use_soft_pcores(6, 8, SoftPcoreMode::Off));
+        assert!(should_use_soft_pcores(12, 8, SoftPcoreMode::On));
+        assert!(!should_use_soft_pcores(6, 0, SoftPcoreMode::On));
+        assert_eq!(SoftPcoreMode::parse(None), SoftPcoreMode::Auto);
+        assert_eq!(SoftPcoreMode::parse(Some("auto")), SoftPcoreMode::Auto);
+        assert_eq!(SoftPcoreMode::parse(Some("1")), SoftPcoreMode::On);
+        assert_eq!(SoftPcoreMode::parse(Some("off")), SoftPcoreMode::Off);
+        assert_eq!(SoftPcoreMode::parse(Some("hard")), SoftPcoreMode::Off);
+    }
+
+    #[test]
+    fn cpu_set_parser_extracts_group0_ids_and_filters_by_mask() {
+        let mut buf = Vec::new();
+        let push = |out: &mut Vec<u8>, kind: u32, id: u32, group: u16, lp: u8| {
+            let mut entry = [0u8; 32];
+            entry[0..4].copy_from_slice(&32u32.to_le_bytes());
+            entry[4..8].copy_from_slice(&kind.to_le_bytes());
+            entry[8..12].copy_from_slice(&id.to_le_bytes());
+            entry[12..14].copy_from_slice(&group.to_le_bytes());
+            entry[14] = lp;
+            out.extend_from_slice(&entry);
+        };
+        push(&mut buf, 0, 0x102, 0, 2);
+        push(&mut buf, 0, 0x100, 0, 0);
+        push(&mut buf, 0, 0x106, 0, 6);
+        push(&mut buf, 0, 0x200, 1, 0); // group 1 ignored
+        push(&mut buf, 1, 0x300, 0, 1); // non-CpuSet ignored
+        let parsed = super::parse_cpu_sets(&buf);
+        assert_eq!(parsed, vec![(2, 0x102), (0, 0x100), (6, 0x106)]);
+        // P-cores 0..5 -> sorted by logical processor index.
+        assert_eq!(super::cpu_set_ids_for_mask(&parsed, 0x3f), vec![0x100, 0x102]);
+        // E-cores 6..13.
+        assert_eq!(super::cpu_set_ids_for_mask(&parsed, 0x3fc0), vec![0x106]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_cpu_sets_apply_cleanly_to_a_worker_thread() {
+        let sets = super::system_cpu_sets();
+        if sets.is_empty() {
+            return;
+        }
+        let first_id = sets[0].1;
+        let ok = std::thread::spawn(move || {
+            super::set_thread_selected_cpu_sets(super::current_thread(), &[first_id])
+        })
+        .join()
+        .unwrap();
+        assert!(ok, "SetThreadSelectedCpuSets should succeed on Windows 10/11");
     }
 }

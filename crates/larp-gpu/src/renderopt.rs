@@ -4,14 +4,21 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
-fn enabled(var: &str) -> bool {
-    // The other render options remain opt-in. They are independent of slot locking.
-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+fn default_on(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+}
+
+fn enabled(var: &str, label: &str) -> bool {
+    let on = default_on(std::env::var(var).ok().as_deref());
+    tracing::info!(on, "renderopt: {label} ({var})");
+    on
 }
 
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD", "non-blocking held queue release & async COM reaper"))
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
@@ -138,6 +145,16 @@ mod made_tests {
         assert_eq!(made.lock(0).get(), 42);
         assert_eq!(made.lock(1).get(), 0);
     }
+
+    #[test]
+    fn renderopt_flags_default_on_and_honor_off_overrides() {
+        assert!(super::default_on(None));
+        assert!(super::default_on(Some("1")));
+        assert!(super::default_on(Some("on")));
+        assert!(!super::default_on(Some("0")));
+        assert!(!super::default_on(Some(" off ")));
+        assert!(!super::default_on(Some("FALSE")));
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -163,7 +180,7 @@ impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR", "CPU descriptor stride/buffer mirror"))
             .then(|| Box::new(Self::allocate(words, slots)))
     }
 
@@ -241,6 +258,7 @@ fn reaper() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
+    crate::host::background_thread(true);
     // SAFETY: sets the priority of this worker only.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -270,8 +288,12 @@ fn reaper() {
 }
 
 /// Drop fence-complete resources on the worker whenever its backlog has
-/// room. A full backlog or unavailable worker falls back to dropping here.
+/// room. A full backlog, VRAM pressure at or past target, or unavailable
+/// worker falls back to dropping here so card memory is reclaimed promptly.
 pub(crate) fn reap(items: Vec<Reaped>) {
+    if crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return;
+    }
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()
