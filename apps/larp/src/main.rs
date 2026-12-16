@@ -247,10 +247,35 @@ enum Console {
     SeriesS,
 }
 
+/// Disables Wave64-on-Wave32 2-bank ping-pong LDS exchanges by default when
+/// `LARP_PINGPONG_EXCHANGE` is unset in the environment. This avoids the
+/// NVIDIA Wave32 `#2835` `CS_IrradianceCache_Shade` frame-time spike while
+/// keeping `shader_cache` and warm-manifest identities cleanly separated from
+/// `=1` runs without modifying `larp-shader` sources (`v072_cache_compat`).
+fn should_default_pingpong_off(existing: Option<&std::ffi::OsStr>) -> bool {
+    existing.is_none()
+}
+
+/// Applies the `LARP_PINGPONG_EXCHANGE=0` process default before logging or
+/// any worker threads start. Returns `true` if the default was installed.
+fn default_pingpong_exchange_off() -> bool {
+    if should_default_pingpong_off(std::env::var_os("LARP_PINGPONG_EXCHANGE").as_deref()) {
+        // SAFETY: called at the start of `main()` while the process is still
+        // single-threaded, before logging or any worker threads are spawned.
+        unsafe { std::env::set_var("LARP_PINGPONG_EXCHANGE", "0") };
+        return true;
+    }
+    false
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    let defaulted_pingpong = default_pingpong_exchange_off();
     larp_core::logging::init();
+    if defaulted_pingpong {
+        tracing::info!("LARP_PINGPONG_EXCHANGE=0 (default: Wave32 LDS ping-pong exchange disabled)");
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
@@ -401,5 +426,14 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn pingpong_exchange_defaults_off_only_when_unset() {
+        use std::ffi::OsStr;
+        assert!(should_default_pingpong_off(None));
+        assert!(!should_default_pingpong_off(Some(OsStr::new("1"))));
+        assert!(!should_default_pingpong_off(Some(OsStr::new("0"))));
+        assert!(!should_default_pingpong_off(Some(OsStr::new(""))));
     }
 }

@@ -75,8 +75,32 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+/// How long a mapped chunk stands with no user before it is unmapped under normal
+/// VRAM headroom, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Shorter idle grace period on tight-budget cards once over `target()` (500 ms).
+const IDLE_TIGHT_OVER_TARGET_US: u64 = 500_000;
+/// Fastest idle grace period when actively over the hard DXGI budget (250 ms —
+/// still several frames of hysteresis against immediate free-then-rebuild churn,
+/// while returning abandoned Geometry/RayTracing tiles 8x faster).
+const IDLE_OVER_BUDGET_US: u64 = 250_000;
+
+fn idle_delay_us_for(figures: Option<crate::cardmem::Figures>, tight: bool) -> u64 {
+    let Some(f) = figures else { return IDLE_US };
+    if f.over_budget() {
+        IDLE_OVER_BUDGET_US
+    } else if tight && f.budget != 0 && f.used > f.target() {
+        IDLE_TIGHT_OVER_TARGET_US
+    } else {
+        IDLE_US
+    }
+}
+
+fn idle_delay_us() -> u64 {
+    let figures = crate::cardmem::figures();
+    let tight = figures.is_some_and(|f| f.budget != 0) && crate::cardmem::tight_budget();
+    idle_delay_us_for(figures, tight)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,10 +206,10 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// set under [`SPARSE`]'s lock, read without it.
 static URGENT: AtomicBool = AtomicBool::new(false);
 
-/// Earliest `crate::host::now_us()` timestamp at which the oldest entry in
-/// `idle` becomes eligible to unmap (`u64::MAX`: `idle` is empty). Avoids
-/// locking [`SPARSE`] on every submission during the 2 s idle grace period.
-static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
+/// `crate::host::now_us()` timestamp of the oldest entry in `idle` (`u64::MAX`:
+/// `idle` is empty). Avoids locking [`SPARSE`] or reading `cardmem` on every
+/// submission while the oldest idle chunk is still within its grace period.
+static OLDEST_IDLE_AT_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -426,7 +450,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                OLDEST_IDLE_AT_US.store(front_at, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -451,20 +475,28 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
-    let now = if urgent {
-        crate::host::now_us()
+    let oldest = OLDEST_IDLE_AT_US.load(Ordering::Acquire);
+    // Compute the adaptive idle delay before locking `SPARSE` to keep
+    // `cardmem::LOOK` outside `SPARSE`'s lock order.
+    let (now, delay) = if urgent {
+        let now = crate::host::now_us();
+        let delay = if oldest == u64::MAX { IDLE_US } else { idle_delay_us() };
+        (now, delay)
     } else {
-        let next = NEXT_IDLE_US.load(Ordering::Acquire);
-        if next == u64::MAX {
+        if oldest == u64::MAX {
             return;
         }
         let now = crate::host::now_us();
         #[cfg(all(test, windows))]
         let now = idle_test::NOW.take().unwrap_or(now);
-        if now < next {
+        if now < oldest.saturating_add(IDLE_OVER_BUDGET_US) {
             return;
         }
-        now
+        let delay = idle_delay_us();
+        if now < oldest.saturating_add(delay) {
+            return;
+        }
+        (now, delay)
     };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -494,7 +526,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(delay) > now {
                 break;
             }
             idle.pop_front();
@@ -527,8 +559,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+        OLDEST_IDLE_AT_US.store(
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at),
             Ordering::Release,
         );
     }
@@ -696,16 +728,17 @@ pub(crate) mod idle_test {
 
     pub(crate) fn unmap_first(host: &Host, buffer: &Sparse, first: Span) {
         drop(first);
-        let deadline = NEXT_IDLE_US.load(Ordering::Acquire);
-        {
+        let oldest = OLDEST_IDLE_AT_US.load(Ordering::Acquire);
+        let deadline = {
             let r = registry();
             assert!(!URGENT.load(Ordering::Acquire));
             assert!(r.to_map.is_empty() && r.dead.is_empty());
             assert_eq!(r.idle.len(), 1);
             let (at, id, chunk) = r.idle[0];
             assert_eq!((id, chunk), (buffer.id, 0));
-            assert_eq!(deadline, at + IDLE_US);
-        }
+            assert_eq!(oldest, at);
+            at.saturating_add(IDLE_US)
+        };
         // Inject only the next non-urgent send's clock sample on this thread.
         NOW.set(Some(deadline));
         send(host);
@@ -720,7 +753,47 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{
+        IDLE_OVER_BUDGET_US, IDLE_TIGHT_OVER_TARGET_US, IDLE_US, TileRun, coalesce_runs,
+        idle_delay_us_for,
+    };
+    use crate::cardmem::Figures;
+
+    #[test]
+    fn adaptive_idle_delay_tightens_under_vram_pressure() {
+        const MIB: u64 = 1 << 20;
+        let budget = 5226 * MIB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        assert_eq!(idle_delay_us_for(None, true), IDLE_US);
+        assert_eq!(
+            idle_delay_us_for(Some(Figures { budget: 0, system: 0, used: 100 * MIB }), true),
+            IDLE_US
+        );
+        // Under or at target keeps the 2 s grace period.
+        assert_eq!(
+            idle_delay_us_for(Some(Figures { budget, system: budget, used: target }), true),
+            IDLE_US
+        );
+        // Tight card past target trims to 500 ms; non-tight card past target stays at 2 s.
+        assert_eq!(
+            idle_delay_us_for(Some(Figures { budget, system: budget, used: target + 1 }), true),
+            IDLE_TIGHT_OVER_TARGET_US
+        );
+        assert_eq!(
+            idle_delay_us_for(Some(Figures { budget, system: budget, used: target + 1 }), false),
+            IDLE_US
+        );
+        // Over hard budget trims to 250 ms on any card.
+        assert_eq!(
+            idle_delay_us_for(Some(Figures { budget, system: budget, used: budget + 1 }), true),
+            IDLE_OVER_BUDGET_US
+        );
+        assert_eq!(
+            idle_delay_us_for(Some(Figures { budget, system: budget, used: budget + 1 }), false),
+            IDLE_OVER_BUDGET_US
+        );
+        const _: () = assert!(IDLE_OVER_BUDGET_US < IDLE_TIGHT_OVER_TARGET_US && IDLE_TIGHT_OVER_TARGET_US < IDLE_US);
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {

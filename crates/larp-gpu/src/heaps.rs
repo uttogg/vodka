@@ -1144,6 +1144,46 @@ mod tests {
         assert_eq!(fixed_kind_for(Kind::Card, Pool::RayTracing, 1 << 20, true), Kind::CardTilesFixed);
         assert_eq!(fixed_kind_for(Kind::Card, Pool::Copies, 4 << 20, true), Kind::Card);
     }
+
+    #[test]
+    fn six_gb_cards_route_prebuilt_rt_slabs_to_dedicated_4_mib_heaps() {
+        use crate::hostmem::Pool;
+        let as_state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        let uav_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // Exact 4 MiB RT acceleration-structure slabs on <=6 GB cards take 1:1
+        // 4 MiB CardTilesFixed heaps so they cannot pin 32 MiB scratch heaps.
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, FIXED_TILE_HEAP, as_state, true),
+            Kind::CardTilesFixed
+        );
+        // Transient RT scratch (UAV state) and non-4 MiB sizes stay in Kind::Card.
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, FIXED_TILE_HEAP, uav_state, true),
+            Kind::Card
+        );
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, 2 << 20, as_state, true),
+            Kind::Card
+        );
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, 8 << 20, as_state, true),
+            Kind::Card
+        );
+        // Larger cards (>= 8 GB) keep Kind::Card unchanged.
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, FIXED_TILE_HEAP, as_state, false),
+            Kind::Card
+        );
+        // Other pools and non-Card kinds stay unchanged.
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::Geometry, FIXED_TILE_HEAP, as_state, true),
+            Kind::Card
+        );
+        assert_eq!(
+            buffer_kind_for(Kind::Upload, Pool::RayTracing, FIXED_TILE_HEAP, as_state, true),
+            Kind::Upload
+        );
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -1225,6 +1265,7 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
+    let kind = buffer_kind(kind, pool, len, state);
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1356,6 +1397,43 @@ fn fixed_kind_for(kind: Kind, pool: crate::hostmem::Pool, len: u64, tight_card: 
 
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     fixed_kind_for(kind, pool, len, card_heap_size() <= ULTRA_SMALL_CARD_HEAP)
+}
+
+/// Routes `Pool::RayTracing` acceleration-structure buffers whose 64 KiB-aligned
+/// placement size `len` equals `FIXED_TILE_HEAP` (4 MiB — covering both 4 MiB
+/// prebuilt BLAS slabs in `crate::rt` and any standalone AS buffer rounding up
+/// to 4 MiB) into dedicated 1:1 `Kind::CardTilesFixed` heaps on 6 GB-class cards
+/// (`card_heap_size() <= ULTRA_SMALL_CARD_HEAP`). Because the placed buffer
+/// occupies the entire 4 MiB heap `[0, 4 MiB)`, no other resource or tile can
+/// coexist in that heap, and long-lived BLAS slabs can no longer pin 32 MiB
+/// `Kind::Card` transient-scratch heaps after RT build bursts.
+fn buffer_kind_for(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    state: D3D12_RESOURCE_STATES,
+    tight_card: bool,
+) -> Kind {
+    match kind {
+        Kind::Card
+            if tight_card
+                && matches!(pool, crate::hostmem::Pool::RayTracing)
+                && state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+                && len == FIXED_TILE_HEAP =>
+        {
+            Kind::CardTilesFixed
+        }
+        kind => kind,
+    }
+}
+
+fn buffer_kind(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    state: D3D12_RESOURCE_STATES,
+) -> Kind {
+    buffer_kind_for(kind, pool, len, state, card_heap_size() <= ULTRA_SMALL_CARD_HEAP)
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the

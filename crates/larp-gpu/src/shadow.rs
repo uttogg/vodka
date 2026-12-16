@@ -275,9 +275,6 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
-/// Budget cutoff for 6 GB class cards (Windows DXGI budget ~5.0–5.4 GiB vs
-/// ~7.0–7.2 GiB on 8 GB cards).
-const SMALL_BUDGET_UNDER: u64 = 6656 << 20;
 /// Tighter default copy cap on `< 6.5 GiB` budgets (RTX 3060 6 GB, etc.):
 /// prevents `Copies` from grabbing hundreds of MiB during early loads before
 /// `Textures` and `RayTracing` arrive; excess copies stay in system RAM.
@@ -289,7 +286,7 @@ fn card_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     {
         return mb.saturating_mul(1 << 20);
     }
-    if budget.is_some_and(|b| b != 0 && b < SMALL_BUDGET_UNDER) {
+    if budget.is_some_and(crate::cardmem::is_small_budget) {
         CARD_MOST_SMALL
     } else {
         CARD_MOST
@@ -425,7 +422,7 @@ fn window_mapped_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64
     {
         return mb.saturating_mul(1 << 20);
     }
-    if budget.is_some_and(|b| b != 0 && b < SMALL_BUDGET_UNDER) {
+    if budget.is_some_and(crate::cardmem::is_small_budget) {
         WINDOW_MAPPED_MOST_SMALL
     } else {
         WINDOW_MAPPED_MOST
@@ -2797,29 +2794,40 @@ impl Shadow {
 
     /// Whether a newly created read-only `bufobj` upload copy should spill to
     /// system RAM (`L0`) rather than consuming scarce local VRAM: only on tight
-    /// (`< 10 GiB` budget) cards once past `cardmem::target()`, and only while
-    /// host physical RAM is confirmed healthy (`shadow_ram_ok()` and `>= 2 GiB`
-    /// available; an unknown RAM query conservatively declines L0 spill).
+    /// (`< 10 GiB` budget) cards once past the card's upload-copy room threshold
+    /// (`placement_cap` on `< 6.5 GiB` budgets, `target()` on 8 GB budgets), and
+    /// only while host RAM is confirmed healthy (`shadow_ram_ok()` plus either
+    /// `>= 2 GiB` available physical RAM, or `>= 1 GiB` physical RAM with
+    /// `>= 4 GiB` commit headroom so Windows standby cache on 32 GB hosts does
+    /// not prematurely shut off L0 spill; an unknown RAM query conservatively
+    /// declines L0 spill).
     fn uploaded_prefers_shared(
         tight_card: bool,
         card_room: bool,
         ram_ok: bool,
-        avail_phys: Option<u64>,
+        ram_headroom: Option<(u64, u64)>,
     ) -> bool {
-        const LOW_RAM_BYTES: u64 = 2 << 30;
-        tight_card
-            && !card_room
-            && ram_ok
-            && avail_phys.is_some_and(|avail| avail >= LOW_RAM_BYTES)
+        const COMFORTABLE_PHYS_BYTES: u64 = 2 << 30;
+        const MIN_PHYS_WITH_COMMIT_BYTES: u64 = 1 << 30;
+        const MIN_COMMIT_BYTES: u64 = 4 << 30;
+        let ram_healthy = ram_headroom.is_some_and(|(avail_phys, avail_commit)| {
+            avail_phys >= COMFORTABLE_PHYS_BYTES
+                || (avail_phys >= MIN_PHYS_WITH_COMMIT_BYTES && avail_commit >= MIN_COMMIT_BYTES)
+        });
+        tight_card && !card_room && ram_ok && ram_healthy
     }
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer of the object's size on 64 KiB, made
     /// zeroed, optionally CPU-mapped; counted apart from the copies of memory
-    /// the GPU owns. On tight-VRAM cards once past `cardmem::target()` with
-    /// confirmed healthy host RAM, read-only uploaded copies spill to system
-    /// RAM (`L0`, accounted by `hostmem` as `Place::Pc`) to avoid pushing local
-    /// VRAM into WDDM paging.
+    /// the GPU owns. On tight-VRAM cards once past the card's upload-copy room
+    /// hint (soft `placement_cap` on 6 GB budgets so early world-load uploads
+    /// start spilling before `Textures` and `RayTracing` arrive — a newly opened
+    /// 16 MiB `ownedslab` or concurrent checks may softly overshoot
+    /// `placement_cap` while `reserve_card_slab` still enforces `target()`;
+    /// `target()` on 8 GB budgets) with confirmed healthy host RAM, read-only
+    /// uploaded copies spill to system RAM (`L0`, accounted by `hostmem` as
+    /// `Place::Pc`) to avoid pushing local VRAM into WDDM paging.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
@@ -2842,7 +2850,7 @@ impl Shadow {
                 true,
                 false,
                 crate::host::shadow_ram_ok(),
-                crate::host::available_physical_ram(),
+                crate::host::host_ram_headroom(),
             )
         };
         // Single entry point for standalone VRAM allocations: budgeted calls
@@ -2869,7 +2877,14 @@ impl Shadow {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
             None => {
                 let tight = crate::cardmem::tight_budget();
-                let spill_now = tight && !crate::cardmem::may_grow(size) && healthy_ram_for_spill();
+                let card_room = if !tight {
+                    true
+                } else if crate::cardmem::small_budget() {
+                    crate::cardmem::has_placement_room(size)
+                } else {
+                    crate::cardmem::may_grow(size)
+                };
+                let spill_now = tight && !card_room && healthy_ram_for_spill();
                 if spill_now {
                     match try_shared() {
                         Some((buffer, placed)) => (buffer, None, placed),
@@ -8049,17 +8064,22 @@ mod wide_chunk_tests {
     fn uploaded_copy_spills_to_shared_ram_only_on_tight_over_target_cards_with_healthy_ram() {
         use super::Shadow;
         const GIB: u64 = 1 << 30;
-        // Tight card over target with confirmed healthy host RAM spills to L0.
-        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some(16 * GIB)));
-        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some(2 * GIB)));
+        // Tight card past VRAM threshold with >= 2 GiB physical RAM spills to L0.
+        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some((16 * GIB, 20 * GIB))));
+        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some((2 * GIB, 2 * GIB))));
+        // Standby cache trimming avail_phys to 1–2 GiB still spills when commit headroom >= 4 GiB.
+        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some((GIB, 4 * GIB))));
+        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some((1620 << 20, 17 * GIB))));
         // Unknown host RAM availability conservatively declines L0 spill.
         assert!(!Shadow::uploaded_prefers_shared(true, false, true, None));
-        // Tight card still under target keeps read-only uploads in local VRAM.
-        assert!(!Shadow::uploaded_prefers_shared(true, true, true, Some(16 * GIB)));
+        // Tight card still within its VRAM room keeps read-only uploads in local VRAM.
+        assert!(!Shadow::uploaded_prefers_shared(true, true, true, Some((16 * GIB, 20 * GIB))));
         // Non-tight (>= 10 GiB budget) cards keep read-only uploads in local VRAM.
-        assert!(!Shadow::uploaded_prefers_shared(false, false, true, Some(16 * GIB)));
-        // Tight host RAM (< 2 GiB available or LARP_HOST_RAM_FLOOR_MB tripped) refuses spill.
-        assert!(!Shadow::uploaded_prefers_shared(true, false, false, Some(16 * GIB)));
-        assert!(!Shadow::uploaded_prefers_shared(true, false, true, Some(2 * GIB - 1)));
+        assert!(!Shadow::uploaded_prefers_shared(false, false, true, Some((16 * GIB, 20 * GIB))));
+        // Explicit LARP_HOST_RAM_FLOOR_MB tripped refuses spill.
+        assert!(!Shadow::uploaded_prefers_shared(true, false, false, Some((16 * GIB, 20 * GIB))));
+        // < 1 GiB physical RAM or (< 2 GiB phys && < 4 GiB commit) refuses spill.
+        assert!(!Shadow::uploaded_prefers_shared(true, false, true, Some((GIB - 1, 20 * GIB))));
+        assert!(!Shadow::uploaded_prefers_shared(true, false, true, Some((2 * GIB - 1, 4 * GIB - 1))));
     }
 }

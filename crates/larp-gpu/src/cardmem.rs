@@ -901,6 +901,39 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
 }
 
+fn has_placement_room_in(
+    f: Figures,
+    texheap_grown: u64,
+    placed_and_slabs: u64,
+    bytes: u64,
+    upscaler: bool,
+) -> bool {
+    if f.budget == 0 {
+        return true;
+    }
+    bytes <= placement_room_since(f, texheap_grown.saturating_add(placed_and_slabs), upscaler)
+}
+
+/// Read-only check of whether `bytes` still fits under [`placement_cap`],
+/// accounting for texture-heap growth, pending placements and card-side slabs
+/// since the active sample. Unlike [`may_place`], this does not mutate
+/// `look.placed` (callers that still allocate on card account via
+/// [`reserve_card_slab`] or [`account_card_slab`]). With no figures (or zero
+/// budget), returns `true`.
+pub(crate) fn has_placement_room(bytes: u64) -> bool {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(f) = look.figures else { return true };
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(look.heaps));
+    has_placement_room_in(
+        f,
+        grown,
+        look.placed.saturating_add(look.slab_bytes()),
+        bytes,
+        upscaler_on(),
+    )
+}
+
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
 /// Reconstruction or frame generation, past the fifth: their own targets
 /// and input copies, and what NGX and Streamline make for themselves, which
@@ -975,15 +1008,51 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether `budget` falls in the tight-budget class (`> 0` and `< SHARE_UNDER`).
+pub(crate) fn is_tight_budget(budget: u64) -> bool {
+    budget != 0 && budget < SHARE_UNDER
+}
+
+/// Latches a budget classification into `cell` only once a non-zero DXGI budget
+/// is observed; a transient `None` or `budget == 0` sample returns `false`
+/// without permanently poisoning the cached result. `sample` is evaluated lazily
+/// only while `cell` is uninitialized so cached hot-path reads avoid locking `LOOK`.
+fn latch_budget_class(
+    cell: &std::sync::OnceLock<bool>,
+    sample: impl FnOnce() -> Option<Figures>,
+    classify: fn(u64) -> bool,
+) -> bool {
+    match cell.get() {
+        Some(&value) => value,
+        None => sample()
+            .filter(|f| f.budget != 0)
+            .is_some_and(|f| *cell.get_or_init(|| classify(f.budget))),
+    }
+}
+
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
+/// Cached once a non-zero budget is observed.
 pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match TIGHT.get() {
-        Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
-    }
+    latch_budget_class(&TIGHT, figures, is_tight_budget)
+}
+
+/// Budget cutoff for 6 GB class cards (Windows DXGI budget ~5.0–5.4 GiB vs
+/// ~7.0–7.2 GiB on 8 GB cards).
+pub(crate) const SMALL_BUDGET_UNDER: u64 = 6656 << 20;
+
+/// Whether `budget` falls in the 6 GB class (`> 0` and `< SMALL_BUDGET_UNDER`).
+pub(crate) fn is_small_budget(budget: u64) -> bool {
+    budget != 0 && budget < SMALL_BUDGET_UNDER
+}
+
+/// Whether the card's DXGI budget is in the 6 GB class (`< SMALL_BUDGET_UNDER`),
+/// cached once a non-zero budget is observed.
+pub(crate) fn small_budget() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    latch_budget_class(&SMALL, figures, is_small_budget)
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -1537,5 +1606,53 @@ mod tests {
         rollback_slab_in(&mut l, b5);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, 0));
         assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_some());
+    }
+
+    #[test]
+    fn small_budget_classification_and_read_only_placement_room_check() {
+        const MIB: u64 = 1 << 20;
+        assert!(!is_tight_budget(0));
+        assert!(is_tight_budget(5226 * MIB));
+        assert!(is_tight_budget(SHARE_UNDER - 1));
+        assert!(!is_tight_budget(SHARE_UNDER));
+        assert!(!is_tight_budget(16 * GIB));
+        assert!(!is_small_budget(0));
+        assert!(is_small_budget(5226 * MIB));
+        assert!(is_small_budget(SMALL_BUDGET_UNDER - 1));
+        assert!(!is_small_budget(SMALL_BUDGET_UNDER));
+        assert!(!is_small_budget(7270 * MIB));
+
+        // Transient None or zero-budget samples must NOT poison OnceLock for a large card,
+        // and once latched the sampler closure must never be called again on the hot path.
+        let tight_cell = std::sync::OnceLock::new();
+        let zero = Figures { budget: 0, system: 0, used: 0 };
+        let large = Figures { budget: 16 * GIB, system: 16 * GIB, used: 4 * GIB };
+        assert!(!latch_budget_class(&tight_cell, || None, is_tight_budget));
+        assert!(!latch_budget_class(&tight_cell, || Some(zero), is_tight_budget));
+        assert!(tight_cell.get().is_none());
+        assert!(!latch_budget_class(&tight_cell, || Some(large), is_tight_budget));
+        assert_eq!(tight_cell.get(), Some(&false));
+        assert!(!latch_budget_class(&tight_cell, || panic!("must not query once latched"), is_tight_budget));
+
+        let small_cell = std::sync::OnceLock::new();
+        let six_gb = Figures { budget: 5226 * MIB, system: 5226 * MIB, used: 2 * GIB };
+        assert!(!latch_budget_class(&small_cell, || Some(zero), is_small_budget));
+        assert!(small_cell.get().is_none());
+        assert!(latch_budget_class(&small_cell, || Some(six_gb), is_small_budget));
+        assert_eq!(small_cell.get(), Some(&true));
+        assert!(latch_budget_class(&small_cell, || panic!("must not query once latched"), is_small_budget));
+
+        let budget = 5226 * MIB;
+        let cap = placement_cap(budget, false);
+        let f = Figures { budget, system: budget, used: cap - 16 * MIB };
+        assert!(has_placement_room_in(f, 0, 0, 16 * MIB, false));
+        assert!(!has_placement_room_in(f, 0, 0, 16 * MIB + 1, false));
+        // Texheap growth and in-flight/committed slabs count against placement room.
+        assert!(!has_placement_room_in(f, 8 * MIB, 8 * MIB, 1, false));
+        assert!(has_placement_room_in(f, 8 * MIB, 0, 8 * MIB, false));
+        // Active upscaler / FG lowers placement_cap further.
+        assert!(!has_placement_room_in(f, 0, 0, 1, true));
+        // Zero DXGI budget never falsely denies placement room.
+        assert!(has_placement_room_in(Figures { budget: 0, system: 0, used: 100 * MIB }, 0, 0, 16 * MIB, true));
     }
 }

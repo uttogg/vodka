@@ -623,15 +623,21 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available physical RAM and commit headroom (`ullAvailPhys`, `ullAvailPageFile`)
+/// on the host in bytes, queried in a single `GlobalMemoryStatusEx` call.
+pub(crate) fn host_ram_headroom() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    host_ram_headroom().map(|(phys, _)| phys)
 }
 
 /// The commit headroom on the host in bytes: the memory the system could
@@ -641,13 +647,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// into the pagefile: free physical RAM alone says nothing about the
 /// commit charge already standing against it.
 pub(crate) fn available_commit_headroom() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
+    host_ram_headroom().map(|(_, commit)| commit)
 }
 
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
@@ -725,6 +725,13 @@ mod host_ram_tests {
         assert!(low.load(Ordering::Relaxed));
         update_shadow_ram(&low, 768, false, || None);
         assert!(!low.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn host_ram_headroom_returns_physical_and_commit_bytes() {
+        let (phys, commit) = host_ram_headroom().expect("GlobalMemoryStatusEx should succeed");
+        assert!(phys > 0);
+        assert!(commit > 0);
     }
 }
 
