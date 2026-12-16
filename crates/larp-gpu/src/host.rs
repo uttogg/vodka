@@ -939,6 +939,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::allocators::trim_idle();
     crate::heaps::trim_idle_card_spare();
+    trim_bind_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -3726,18 +3727,33 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them (capped at 64 MiB
-/// so idle `Pool::Bind` scratch never bloats VRAM).
+/// on 8 GB+ cards so idle `Pool::Bind` scratch never bloats VRAM).
 const SPARE_MOST: u64 = 64 << 20;
+/// Tighter idle scratch spare cap on 6 GB-class cards (`< 6.5 GiB` DXGI budget):
+/// still retains 6x 4 MiB or 96x 256 KiB warm `GPU_UPLOAD` chunks while returning
+/// up to 40 MiB of idle `Pool::Bind` local VRAM.
+const SPARE_MOST_SMALL: u64 = 24 << 20;
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
 const CARD_CONST_FIRST: u64 = 256 << 10;
 /// Overflow slab size for `HostList::card_constants` (`1 MiB`).
 const CARD_CONST_FULL: u64 = 1 << 20;
-/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB`).
+/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB` on 8 GB+ cards).
 /// Excess slabs returned on `HostList::reset()` / `Drop` are released outside
 /// the pool lock instead of hoarded.
 const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+/// Tighter idle `card_constants` spare cap on 6 GB-class cards (`12 MiB`,
+/// returning up to 20 MiB of idle `Pool::Bind` local VRAM).
+const CARD_CONST_SPARE_MOST_SMALL: u64 = 12 << 20;
+
+const fn spare_cap_for(small: bool) -> u64 {
+    if small { SPARE_MOST_SMALL } else { SPARE_MOST }
+}
+
+const fn card_const_spare_cap_for(small: bool) -> u64 {
+    if small { CARD_CONST_SPARE_MOST_SMALL } else { CARD_CONST_SPARE_MOST }
+}
 
 /// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
 /// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
@@ -3768,10 +3784,17 @@ impl<T> CardConstPool<T> {
 
     /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
     /// remain in `slabs` so the caller drops their COM resources outside the lock.
+    #[cfg(test)]
     fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
+        self.give_capped(slabs, CARD_CONST_SPARE_MOST);
+    }
+
+    /// Admits returned slabs up to `cap`. Uses saturating subtraction so a
+    /// downward cap latch (when 6 GB DXGI budget initializes) never underflows.
+    fn give_capped(&mut self, slabs: &mut Vec<(T, u64)>, cap: u64) {
         let kept = slabs.extract_if(.., |&mut (_, size)| {
             if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
-                || size > CARD_CONST_SPARE_MOST - self.bytes
+                || size > cap.saturating_sub(self.bytes)
             {
                 return false;
             }
@@ -3785,6 +3808,30 @@ impl<T> CardConstPool<T> {
                 self.full.push(slab);
             }
         }
+    }
+
+    /// Evicts oldest excess slabs (1 MiB first, then 256 KiB) until `self.bytes <= cap`.
+    /// Caller must drop the returned vector outside the pool lock.
+    fn trim_to(&mut self, cap: u64) -> Vec<T> {
+        let excess = self.bytes.saturating_sub(cap);
+        if excess == 0 {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        let drop_full = (excess.div_ceil(CARD_CONST_FULL) as usize).min(self.full.len());
+        if drop_full != 0 {
+            self.bytes -= (drop_full as u64) * CARD_CONST_FULL;
+            evicted.extend(self.full.drain(..drop_full));
+        }
+        let rem = self.bytes.saturating_sub(cap);
+        if rem != 0 {
+            let drop_first = (rem.div_ceil(CARD_CONST_FIRST) as usize).min(self.first.len());
+            if drop_first != 0 {
+                self.bytes -= (drop_first as u64) * CARD_CONST_FIRST;
+                evicted.extend(self.first.drain(..drop_first));
+            }
+        }
+        evicted
     }
 }
 
@@ -3814,9 +3861,17 @@ fn return_card_constants(constants: &Mutex<CardConstants>) {
         std::mem::take(&mut active.slabs)
     };
     if !slabs.is_empty() {
-        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+        // Compute cap before locking `CARD_CONST_SPARE` to keep `cardmem::LOOK`
+        // outside the spare-pool lock order.
+        let cap = card_const_spare_cap_for(crate::cardmem::small_budget());
+        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give_capped(&mut slabs, cap);
     }
     // Excess buffers drop here, outside both locks.
+}
+
+fn trim_card_const_spare_to<T>(pool: &Mutex<CardConstPool<T>>, cap: u64) {
+    let evicted = pool.lock().unwrap_or_else(|e| e.into_inner()).trim_to(cap);
+    drop(evicted);
 }
 
 /// Per-list active `card_constants` slabs. Returns all slabs to
@@ -3942,9 +3997,14 @@ impl<T> Spare<T> {
 
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
+    #[cfg(test)]
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        self.give_capped(chunks, SPARE_MOST);
+    }
+
+    fn give_capped(&mut self, chunks: &mut Vec<(T, u64)>, cap: u64) {
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > cap.saturating_sub(self.bytes) {
                 return false;
             }
             self.bytes += size;
@@ -3957,6 +4017,30 @@ impl<T> Spare<T> {
                 self.full.push(chunk);
             }
         }
+    }
+
+    /// Evicts oldest excess chunks (4 MiB first, then 256 KiB) until `self.bytes <= cap`.
+    /// Caller must update `ALIVE` and drop the returned chunks outside the pool lock.
+    fn trim_to(&mut self, cap: u64) -> Vec<(T, u64)> {
+        let excess = self.bytes.saturating_sub(cap);
+        if excess == 0 {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        let drop_full = (excess.div_ceil(SCRATCH_CHUNK) as usize).min(self.full.len());
+        if drop_full != 0 {
+            self.bytes -= (drop_full as u64) * SCRATCH_CHUNK;
+            evicted.extend(self.full.drain(..drop_full).map(|c| (c, SCRATCH_CHUNK)));
+        }
+        let rem = self.bytes.saturating_sub(cap);
+        if rem != 0 {
+            let drop_first = (rem.div_ceil(SCRATCH_FIRST) as usize).min(self.first.len());
+            if drop_first != 0 {
+                self.bytes -= (drop_first as u64) * SCRATCH_FIRST;
+                evicted.extend(self.first.drain(..drop_first).map(|c| (c, SCRATCH_FIRST)));
+            }
+        }
+        evicted
     }
 }
 
@@ -3993,19 +4077,25 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list, or freed past the active spare cap and
+/// outside the pool lock.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        let cap = spare_cap_for(crate::cardmem::small_budget());
+        give_chunks_to_cap(chunks, &SPARE, &ALIVE, cap);
     }
 }
 
+#[cfg(test)]
 fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+    give_chunks_to_cap(chunks, pool, alive, SPARE_MOST);
+}
+
+fn give_chunks_to_cap<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], cap: u64) {
     {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (count, bytes) = (chunks.len(), spare.bytes);
-        spare.give(chunks);
+        spare.give_capped(chunks, cap);
         if chunks.len() != count {
             alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
             alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
@@ -4024,6 +4114,34 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
     } else {
         chunks.clear();
     }
+}
+
+fn trim_spare_to<T>(pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], cap: u64) {
+    let evicted = {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = spare.trim_to(cap);
+        if !evicted.is_empty() {
+            let count = evicted.len() as u64;
+            let bytes = evicted.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
+            alive[3].fetch_sub(count, Ordering::Relaxed);
+            alive[4].fetch_sub(bytes, Ordering::Relaxed);
+            alive[1].fetch_sub(count, Ordering::Relaxed);
+            alive[2].fetch_sub(bytes, Ordering::Relaxed);
+        }
+        evicted
+    };
+    drop(evicted);
+}
+
+/// Trims idle `Pool::Bind` scratch and card-constant spare pools down to the
+/// 6 GB small-budget caps on `< 6.5 GiB` budgets (reclaiming any chunks cached
+/// before the DXGI budget latched). Drops COM buffers outside the pool locks.
+fn trim_bind_spares() {
+    if !crate::cardmem::small_budget() {
+        return;
+    }
+    trim_spare_to(&SPARE, &ALIVE, SPARE_MOST_SMALL);
+    trim_card_const_spare_to(&CARD_CONST_SPARE, CARD_CONST_SPARE_MOST_SMALL);
 }
 
 #[cfg(test)]
@@ -4149,6 +4267,92 @@ mod scratch_pool_tests {
         for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
+    }
+
+    #[test]
+    fn small_budget_caps_and_trims_bind_spares_off_lock_with_exact_accounting() {
+        use std::sync::{Arc, Weak};
+
+        struct Probe(Weak<Mutex<Spare<Probe>>>, u32);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    assert!(pool.try_lock().is_ok(), "trimmed chunk dropped under pool lock");
+                }
+            }
+        }
+
+        assert_eq!(spare_cap_for(false), SPARE_MOST);
+        assert_eq!(spare_cap_for(true), SPARE_MOST_SMALL);
+        assert_eq!(card_const_spare_cap_for(false), CARD_CONST_SPARE_MOST);
+        assert_eq!(card_const_spare_cap_for(true), CARD_CONST_SPARE_MOST_SMALL);
+
+        let pool = Arc::new(Mutex::new(Spare::new()));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        // Pre-latch: fill to 40 MiB (10 x 4 MiB chunks) under the 64 MiB default cap.
+        let mut pre: Vec<_> = (0..10u32).map(|id| (Probe(Arc::downgrade(&pool), id), SCRATCH_CHUNK)).collect();
+        alive[1].store(10, Ordering::Relaxed);
+        alive[2].store(10 * SCRATCH_CHUNK, Ordering::Relaxed);
+        give_chunks_to_cap(&mut pre, &pool, &alive, SPARE_MOST);
+        assert!(pre.is_empty());
+        assert_eq!(pool.lock().unwrap().bytes, 40 << 20);
+
+        // Post-latch downward cap (24 MiB): returning another chunk must not underflow
+        // and must reject it off-lock.
+        let mut extra = vec![(Probe(Arc::downgrade(&pool), 99), SCRATCH_FIRST)];
+        alive[1].fetch_add(1, Ordering::Relaxed);
+        alive[2].fetch_add(SCRATCH_FIRST, Ordering::Relaxed);
+        give_chunks_to_cap(&mut extra, &pool, &alive, SPARE_MOST_SMALL);
+        assert!(extra.is_empty());
+        assert_eq!(alive[1].load(Ordering::Relaxed), 10);
+        assert_eq!(alive[2].load(Ordering::Relaxed), 40 << 20);
+
+        // Trim down to 24 MiB: drops the 4 oldest 4 MiB chunks (ids 0..4) off-lock,
+        // keeping the 6 newest (ids 4..10) and updating ALIVE counters consistently.
+        trim_spare_to(&pool, &alive, SPARE_MOST_SMALL);
+        for (i, expected) in [(1, 6), (2, SPARE_MOST_SMALL), (3, 6), (4, SPARE_MOST_SMALL)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+        let taken = {
+            let mut guard = pool.lock().unwrap();
+            assert_eq!(guard.bytes, SPARE_MOST_SMALL);
+            guard.take(SCRATCH_CHUNK)
+        };
+        assert_eq!(taken.map(|p| p.1), Some(9));
+
+        // CardConstPool trims oldest 1 MiB slabs first, then 256 KiB slabs off-lock.
+        struct ConstProbe(Weak<Mutex<CardConstPool<ConstProbe>>>, u32);
+        impl Drop for ConstProbe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    assert!(pool.try_lock().is_ok(), "trimmed card-const slab dropped under pool lock");
+                }
+            }
+        }
+        let cpool = Arc::new(Mutex::new(CardConstPool::new()));
+        {
+            let mut slabs: Vec<_> = (0..20u32)
+                .map(|id| (ConstProbe(Arc::downgrade(&cpool), id), CARD_CONST_FULL))
+                .collect();
+            slabs.push((ConstProbe(Arc::downgrade(&cpool), 100), CARD_CONST_FIRST));
+            cpool.lock().unwrap().give_capped(&mut slabs, CARD_CONST_SPARE_MOST);
+            assert!(slabs.is_empty());
+        }
+        trim_card_const_spare_to(&cpool, CARD_CONST_SPARE_MOST_SMALL);
+        let (remaining_bytes, newest_full, kept_first) = {
+            let mut cguard = cpool.lock().unwrap();
+            assert!(cguard.bytes <= CARD_CONST_SPARE_MOST_SMALL);
+            // 20 MiB + 256 KiB -> excess 8 MiB + 256 KiB -> drops 9 oldest 1 MiB slabs (0..9),
+            // keeping 11 MiB + 256 KiB (newest 1 MiB slab is id 19, 256 KiB slab 100 intact).
+            (
+                cguard.bytes,
+                cguard.take(CARD_CONST_FULL),
+                cguard.take(CARD_CONST_FIRST),
+            )
+        };
+        assert_eq!(remaining_bytes, 11 * CARD_CONST_FULL + CARD_CONST_FIRST);
+        assert_eq!(newest_full.map(|p| p.1), Some(19));
+        assert_eq!(kept_first.map(|p| p.1), Some(100));
     }
 }
 

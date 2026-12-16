@@ -604,9 +604,17 @@ impl AliasPolicy {
     }
 
     fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
-        !self.automatic || memory.is_some_and(|f| {
-            bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
-        })
+        !self.automatic
+            || memory.is_some_and(|f| {
+                // On 6 GB-class budgets (`< 6.5 GiB` DXGI budget), the alias pool
+                // is laid out on the empty main menu before ~3.5 GiB of world
+                // assets load, so `target - used - reserve` overstates steady-state
+                // headroom. Skip automatic whole-format R11G11B10 isolation (~150 MiB)
+                // while keeping explicit `LARP_ALIAS_OWN` overrides and all HDR
+                // overlap safeguards (`incompatible_tiled_2d_pair` / shoreline) intact.
+                !crate::cardmem::is_small_budget(f.budget)
+                    && bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
+            })
     }
 }
 
@@ -1395,6 +1403,19 @@ mod alias_policy_tests {
         assert!(!auto.fits(None, 1));
         let forced = AliasPolicy::new(Some("26"), None, None);
         assert!(forced.fits(None, 1));
+    }
+
+    #[test]
+    fn automatic_isolation_is_skipped_on_six_gib_budget_even_with_empty_startup_vram() {
+        let auto = AliasPolicy::new(None, None, None);
+        // 6 GB card (~5226 MiB DXGI budget) during main-menu startup (~900 MiB used):
+        // automatic isolation must decline so the alias pool does not lock ~150 MiB
+        // permanently before world streaming begins.
+        let six_gb_menu = Figures { system: 5226 << 20, budget: 5226 << 20, used: 900 << 20 };
+        assert!(!auto.fits(Some(six_gb_menu), 548 << 20));
+        // Explicit `LARP_ALIAS_OWN=26` still overrides on 6 GB cards.
+        let forced = AliasPolicy::new(Some("26"), None, None);
+        assert!(forced.fits(Some(six_gb_menu), 548 << 20));
     }
 }
 

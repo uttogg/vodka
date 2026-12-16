@@ -327,7 +327,7 @@ fn card_most() -> u64 {
 /// `< 6.5 GiB` budgets (RTX 3060 6 GB, etc.): keeps early/hot small buffers in
 /// local VRAM while spilling bulk world-load read-only `bufobj` copies to
 /// system RAM (`L0`) BEFORE `Textures` and `RayTracing` fill the 6 GB budget.
-const UPLOADED_CARD_MOST_SMALL: u64 = 64 << 20;
+const UPLOADED_CARD_MOST_SMALL: u64 = 16 << 20;
 
 fn uploaded_card_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     if let Some(bytes) = parse_mb_override(override_mb) {
@@ -8236,8 +8236,9 @@ mod wide_chunk_tests {
     fn six_gb_budget_caps_uploaded_card_vram_and_charge_rolls_back_cleanly() {
         use super::{UPLOADED_CARD_MOST_SMALL, UploadedCardCharge, uploaded_card_most_for};
         const MIB: u64 = 1 << 20;
-        // 6 GB card (~5226 MiB DXGI budget) caps read-only uploaded copies to 64 MiB VRAM.
+        // 6 GB card (~5226 MiB DXGI budget) caps read-only uploaded copies to 16 MiB VRAM.
         assert_eq!(uploaded_card_most_for(None, Some(5226 * MIB)), UPLOADED_CARD_MOST_SMALL);
+        assert_eq!(UPLOADED_CARD_MOST_SMALL, 16 * MIB);
         // 8 GB+ cards and unknown/zero budgets stay uncapped (u64::MAX).
         assert_eq!(uploaded_card_most_for(None, Some(7270 * MIB)), u64::MAX);
         assert_eq!(uploaded_card_most_for(None, None), u64::MAX);

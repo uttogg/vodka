@@ -1150,19 +1150,24 @@ mod tests {
         use crate::hostmem::Pool;
         let as_state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
         let uav_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        // Exact 4 MiB RT acceleration-structure slabs on <=6 GB cards take 1:1
-        // 4 MiB CardTilesFixed heaps so they cannot pin 32 MiB scratch heaps.
+        // All <= 4 MiB RT acceleration-structure buffers on <=6 GB cards route to
+        // 4 MiB CardTilesFixed heaps so long-lived BLAS/TLAS buffers cannot pin
+        // 32 MiB transient scratch heaps.
         assert_eq!(
             buffer_kind_for(Kind::Card, Pool::RayTracing, FIXED_TILE_HEAP, as_state, true),
             Kind::CardTilesFixed
         );
-        // Transient RT scratch (UAV state) and non-4 MiB sizes stay in Kind::Card.
-        assert_eq!(
-            buffer_kind_for(Kind::Card, Pool::RayTracing, FIXED_TILE_HEAP, uav_state, true),
-            Kind::Card
-        );
         assert_eq!(
             buffer_kind_for(Kind::Card, Pool::RayTracing, 2 << 20, as_state, true),
+            Kind::CardTilesFixed
+        );
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, STEP, as_state, true),
+            Kind::CardTilesFixed
+        );
+        // Transient RT scratch (UAV state) and > 4 MiB sizes stay in Kind::Card.
+        assert_eq!(
+            buffer_kind_for(Kind::Card, Pool::RayTracing, FIXED_TILE_HEAP, uav_state, true),
             Kind::Card
         );
         assert_eq!(
@@ -1400,13 +1405,12 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
 }
 
 /// Routes `Pool::RayTracing` acceleration-structure buffers whose 64 KiB-aligned
-/// placement size `len` equals `FIXED_TILE_HEAP` (4 MiB — covering both 4 MiB
-/// prebuilt BLAS slabs in `crate::rt` and any standalone AS buffer rounding up
-/// to 4 MiB) into dedicated 1:1 `Kind::CardTilesFixed` heaps on 6 GB-class cards
-/// (`card_heap_size() <= ULTRA_SMALL_CARD_HEAP`). Because the placed buffer
-/// occupies the entire 4 MiB heap `[0, 4 MiB)`, no other resource or tile can
-/// coexist in that heap, and long-lived BLAS slabs can no longer pin 32 MiB
-/// `Kind::Card` transient-scratch heaps after RT build bursts.
+/// placement size `len` fits within `FIXED_TILE_HEAP` (`<= 4 MiB`, covering
+/// 4 MiB prebuilt BLAS slabs as well as smaller standalone BLAS/TLAS buffers
+/// in `crate::rt`) into `Kind::CardTilesFixed` (`4 MiB` heaps) on 6 GB-class
+/// cards (`card_heap_size() <= ULTRA_SMALL_CARD_HEAP`). This keeps long-lived
+/// acceleration structures alongside RT structure tiles instead of pinning
+/// `32 MiB` `Kind::Card` transient-scratch heaps after RT build bursts.
 fn buffer_kind_for(
     kind: Kind,
     pool: crate::hostmem::Pool,
@@ -1419,7 +1423,7 @@ fn buffer_kind_for(
             if tight_card
                 && matches!(pool, crate::hostmem::Pool::RayTracing)
                 && state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
-                && len == FIXED_TILE_HEAP =>
+                && len <= FIXED_TILE_HEAP =>
         {
             Kind::CardTilesFixed
         }
