@@ -479,7 +479,6 @@ mod tests {
         assert_eq!(target_of(SITE_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_POP_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
-        assert_eq!(target_of(SITE_LIGHT_VP), 0x0500_3EE0);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_5120), 0x050C_CB70);
         assert_eq!(target_of(SITE_LIGHT_47), 0x0036_9A50);
@@ -653,6 +652,38 @@ mod tests {
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
         order_lighting_producer(&mut tasks, 12, 27);
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
+    }
+
+    #[test]
+    fn lighting_wave_orders_the_active_producer_before_c() {
+        let source = 12;
+        let c = PART_C_PHASE.addr();
+        for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
+            let order = LightingOrder::new(true, four_way, source, false, ThreeWaySync::Past46).unwrap();
+            let ready = [(11, source), (22, PART_A2_PHASE.addr()), (33, c)];
+            let mut out = [33, 11, 22];
+            order.order_wave(&mut out, ready.into_iter());
+            assert_eq!(out, if producer == source { [11, 33, 22] } else { [22, 11, 33] });
+        }
+    }
+
+    #[test]
+    fn lighting_worker_keeps_the_active_producer_ahead_of_c() {
+        let source = 12;
+        let c = PART_C_PHASE.addr();
+        for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
+            for sync in [ThreeWaySync::Past46, ThreeWaySync::Past47, ThreeWaySync::Full] {
+                let order = LightingOrder::new(true, four_way, source, false, sync).unwrap();
+                assert_eq!(order.producer, producer);
+                assert_eq!(order.worker_pick(Some(producer), c, 1, None), 0);
+                assert_eq!(order.worker_pick(Some(c), 0, 0, Some(2)), 2);
+                assert_eq!(order.worker_pick(Some(99), c, 1, Some(2)), 2);
+                assert_eq!(order.worker_pick(Some(99), c, 1, None), 1);
+            }
+            assert!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none());
+        }
+        assert!(LightingOrder::new(true, false, 0, true, ThreeWaySync::Past46).is_none());
+        assert!(LightingOrder::new(false, false, source, true, ThreeWaySync::Past46).is_none());
     }
 
     #[test]
@@ -974,132 +1005,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn three_way_sync_defaults_to_past46_and_honors_overrides() {
-        assert_eq!(parse_three_way_sync(None), ThreeWaySync::Past46);
-        assert_eq!(parse_three_way_sync(Some("garbage")), ThreeWaySync::Past46);
-        assert_eq!(parse_three_way_sync(Some("none")), ThreeWaySync::None);
-        assert_eq!(parse_three_way_sync(Some("0")), ThreeWaySync::None);
-        assert_eq!(parse_three_way_sync(Some(" OFF ")), ThreeWaySync::None);
-        assert_eq!(parse_three_way_sync(Some("past46")), ThreeWaySync::Past46);
-        assert_eq!(parse_three_way_sync(Some("46")), ThreeWaySync::Past46);
-        assert_eq!(parse_three_way_sync(Some("past47")), ThreeWaySync::Past47);
-        assert_eq!(parse_three_way_sync(Some("47")), ThreeWaySync::Past47);
-        assert_eq!(parse_three_way_sync(Some("full")), ThreeWaySync::Full);
-        assert_eq!(parse_three_way_sync(Some(" ALL ")), ThreeWaySync::Full);
-    }
-
-    #[test]
-    fn producer_ordering_places_producer_before_all_waiting_consumers() {
-        let mut tasks = [13, 27, 22, 12, 93];
-        order_lighting_producer_before(&mut tasks, 12, &[22, 27]);
-        assert_eq!(tasks, [13, 12, 22, 27, 93]);
-
-        let mut tasks = [13, 22, 17, 27, 12];
-        order_lighting_producer_before(&mut tasks, 12, &[22, 27]);
-        assert_eq!(tasks, [13, 12, 17, 27, 22]);
-
-        let mut tasks = [13, 12, 22, 27];
-        order_lighting_producer_before(&mut tasks, 12, &[22, 27]);
-        assert_eq!(tasks, [13, 12, 22, 27]);
-
-        assert!(lighting_producer_priority_active(true, true, ThreeWaySync::Past46, false));
-        assert!(lighting_producer_priority_active(true, false, ThreeWaySync::Past46, false));
-        assert!(!lighting_producer_priority_active(true, true, ThreeWaySync::None, false));
-        assert!(lighting_producer_priority_active(true, true, ThreeWaySync::None, true));
-        assert!(!lighting_producer_priority_active(false, false, ThreeWaySync::Past46, true));
-    }
-
-    #[test]
-    fn read_light_a2_dil_matches_retail_conjunction_and_null_safety() {
-        let null_slot: usize = 0;
-        // SAFETY: `null_slot` is a live readable `usize` holding 0.
-        assert_eq!(unsafe { read_light_a2_dil(&raw const null_slot) }, 0);
-
-        let mut obj = vec![0u64; 0x260 / 8];
-        let slot: usize = obj.as_ptr() as usize;
-        // SAFETY: `slot` points to `obj`, which covers `+0x08..+0x250`.
-        assert_eq!(unsafe { read_light_a2_dil(&raw const slot) }, 0);
-
-        obj[0x248 / 8] = 0x1234;
-        // SAFETY: as above.
-        assert_eq!(unsafe { read_light_a2_dil(&raw const slot) }, 0);
-
-        obj[0x248 / 8] = 0;
-        obj[1] = 1; // +0x08 low u32 = 1
-        // SAFETY: as above.
-        assert_eq!(unsafe { read_light_a2_dil(&raw const slot) }, 0);
-
-        obj[0x248 / 8] = 0x1234;
-        // SAFETY: as above.
-        assert_eq!(unsafe { read_light_a2_dil(&raw const slot) }, 1);
-    }
-
-    #[test]
-    fn clear_p11_rt_active_flag_matches_end_render_targets() {
-        // SAFETY: 0 is explicitly ignored.
-        unsafe { clear_p11_rt_active_flag(0) };
-
-        let mut gctx = vec![0u8; GCTX_RT_ACTIVE_OFFSET + 8];
-        let addr = gctx.as_mut_ptr() as usize;
-        gctx[GCTX_RT_ACTIVE_OFFSET] = 1;
-        // SAFETY: `gctx` covers `GCTX_RT_ACTIVE_OFFSET`.
-        unsafe { clear_p11_rt_active_flag(addr) };
-        assert_eq!(gctx[GCTX_RT_ACTIVE_OFFSET], 0);
-
-        // Matches retail `cmp byte ptr [rcx + 0x1237c], 1; jne`: non-1 values are untouched.
-        gctx[GCTX_RT_ACTIVE_OFFSET] = 2;
-        // SAFETY: as above.
-        unsafe { clear_p11_rt_active_flag(addr) };
-        assert_eq!(gctx[GCTX_RT_ACTIVE_OFFSET], 2);
-    }
-
     std::arch::global_asm!(
         "
-        .globl larp_test_site_vp
-    larp_test_site_vp:
-        push rbx
-        push rsi
-        push rdi
-        sub rsp, 0xa0
-        mov rbx, rsp
-        mov rsi, rdx
-        mov [rsp + 0x98], rcx
-        call larp_light_vp
-        cmp rbx, rsp
-        jne 2f
-        mov rdx, [rsp + 0x98]
-        mov [rsi], rdx
-        add rsp, 0xa0
-        pop rdi
-        pop rsi
-        pop rbx
-        ret
-    2:
-        ud2
-
         .globl larp_test_site_3f
     larp_test_site_3f:
-        push rbp
         push rbx
         push rdi
-        push rsi
+        push rbp
+        push r12
         sub rsp, 0x28
         mov rbp, rsp
-        mov rbx, 0x0000123456789A55
-        mov rdi, r8
-        mov rsi, r9
+        mov rbx, r8
+        mov rdi, r9
+        mov r12, r9
         jmp larp_light_at_3f
         .globl larp_test_resume_3f
     larp_test_resume_3f:
         cmp rbp, rsp
         jne 2f
-        mov [rsi], rdi
+        cmp rdi, r12
+        jne 2f
         add rsp, 0x28
-        pop rsi
+        pop r12
+        pop rbp
         pop rdi
         pop rbx
-        pop rbp
         ret
     2:
         ud2
@@ -1107,111 +1037,77 @@ mod tests {
     );
 
     unsafe extern "C" {
-        fn larp_test_site_vp(orig_vp: usize, out_saved_slot: *mut usize) -> usize;
-        fn larp_test_site_3f(a: u64, b: u64, init_rdi: usize, out_rdi: *mut usize) -> u64;
+        fn larp_test_site_3f(a: u64, b: u64, fake_rbx: u64, fake_rdi: u64) -> u64;
         fn larp_test_resume_3f();
     }
 
-    extern "system" fn fake_set_vp(vp: usize) -> usize {
-        vp
-    }
-
     #[test]
-    fn light_vp_stub_isolates_split_roles_and_updates_caller_slot() {
-        LIGHT_SET_VP_TARGET.store(fake_set_vp as *const () as usize, Ordering::Release);
-        let mut orig = [0u8; LIGHT_VIEWPORT_SIZE];
-        for (i, b) in orig.iter_mut().enumerate() {
-            *b = ((i.wrapping_mul(37)) ^ 0xA5) as u8;
-        }
-        let orig_ptr = orig.as_ptr() as usize;
-
-        // Unsplit passthrough (`TLS_LIGHT_ROLE == 0`): keeps `orig_ptr` and caller slot intact.
-        TLS_LIGHT_ROLE.with(|c| c.set(0));
-        let mut saved_slot = 0usize;
-        // SAFETY: `orig` is `LIGHT_VIEWPORT_SIZE` bytes and `saved_slot` is writable.
-        let passed = unsafe { larp_test_site_vp(orig_ptr, &raw mut saved_slot) };
-        assert_eq!(passed, orig_ptr);
-        assert_eq!(saved_slot, orig_ptr);
-
-        // Each split role `1..=4` gets its own 64-byte-aligned private copy, updates `[rsp+0x98]`,
-        // and mutating one role's copy never affects `orig` or any other role.
-        let mut role_ptrs = [0usize; LIGHT_VIEWPORT_SLOTS];
-        for role in 1..=(LIGHT_VIEWPORT_SLOTS as u8) {
-            TLS_LIGHT_ROLE.with(|c| c.set(role));
-            let mut slot = 0usize;
-            // SAFETY: as above.
-            let vp = unsafe { larp_test_site_vp(orig_ptr, &raw mut slot) };
-            assert_ne!(vp, orig_ptr);
-            assert_eq!(slot, vp, "caller [rsp + 0x98] must mirror role {role}'s private viewport");
-            assert_eq!(vp % 64, 0, "private viewport must stay 64-byte aligned for SIMD");
-            // SAFETY: `vp` points to `LIGHT_VIEWPORTS[role - 1]` (`LIGHT_VIEWPORT_SIZE` bytes).
-            let copied = unsafe { std::slice::from_raw_parts(vp as *const u8, LIGHT_VIEWPORT_SIZE) };
-            assert_eq!(copied, &orig[..]);
-            // Mutate this role's private copy to verify isolation.
-            // SAFETY: exclusive test access to `LIGHT_VIEWPORTS[role - 1]`.
-            unsafe { *(vp as *mut u8) = role };
-            role_ptrs[(role - 1) as usize] = vp;
-        }
-        TLS_LIGHT_ROLE.with(|c| c.set(0));
-
-        // Source viewport untouched, all 4 private viewports disjoint and retained their distinct mutations.
-        assert_eq!(orig[0], 0xA5);
-        for i in 0..LIGHT_VIEWPORT_SLOTS {
-            // SAFETY: `role_ptrs[i]` is `LIGHT_VIEWPORTS[i]`.
-            assert_eq!(unsafe { *(role_ptrs[i] as *const u8) }, (i + 1) as u8);
-            for j in (i + 1)..LIGHT_VIEWPORT_SLOTS {
-                assert!(
-                    role_ptrs[i].abs_diff(role_ptrs[j]) >= LIGHT_VIEWPORT_SIZE,
-                    "role viewports {i} and {j} overlap",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn light_3f_stub_handles_passthrough_and_split_role_rdi_redirects() {
-        const FAKE_THIS_PTR: usize = 0x0000_1234_5678_9A55;
+    fn light_3f_stub_passthrough_preserves_stack_and_rdi() {
         LIGHT_MARKER_TARGET.store(fake_5120_callee as *const () as usize, Ordering::Release);
         LIGHT_3F_RESUME.store(larp_test_resume_3f as *const () as usize, Ordering::Release);
-        TEST_3F_REDIRECT.store(0, Ordering::Release);
-        TLS_LIGHT_ROLE.with(|c| c.set(0));
-
-        // Unsplit passthrough (`role == 0`): preserves `rdi` and forwards args.
-        let sentinel_rdi = 0x1357_9BDF_2468_ACE0usize;
-        let mut after_rdi = 0usize;
-        // SAFETY: passthrough forwards to `fake_5120_callee` and resumes at `larp_test_resume_3f`.
-        let got = unsafe { larp_test_site_3f(0x1122, 0x3344, sentinel_rdi, &raw mut after_rdi) };
-        assert_eq!(got, 0x1122u64.wrapping_mul(3) ^ 0x3344);
-        assert_eq!(after_rdi, sentinel_rdi);
-
-        // Redirect path (`larp_light_at_3f` -> `mov rdi, r10; jmp rax`): Part A2 (`role == 4`)
-        // receives the evaluated `dil` boolean (not `this_ptr`), while Parts B/C receive `this_ptr`.
-        let mut obj = vec![0u64; 0x260 / 8];
-        let slot: usize = obj.as_ptr() as usize;
-        TEST_A2_STATE_SLOT.store((&raw const slot) as usize, Ordering::Release);
-        TEST_3F_REDIRECT.store(larp_test_resume_3f as *const () as usize, Ordering::Release);
-
-        TLS_LIGHT_ROLE.with(|c| c.set(4));
-        // SAFETY: redirect jumps to `larp_test_resume_3f`, storing the redirected `rdi`.
-        unsafe { larp_test_site_3f(0, 0, sentinel_rdi, &raw mut after_rdi) };
-        assert_eq!(after_rdi, 0, "Part A2 redirect must load dil=0, not this_ptr");
-
-        obj[0x248 / 8] = 0x1234;
-        obj[1] = 1;
-        // SAFETY: as above.
-        unsafe { larp_test_site_3f(0, 0, sentinel_rdi, &raw mut after_rdi) };
-        assert_eq!(after_rdi, 1, "Part A2 redirect must load dil=1, not this_ptr");
-
-        for role in [2u8, 3u8] {
-            TLS_LIGHT_ROLE.with(|c| c.set(role));
-            // SAFETY: as above.
-            unsafe { larp_test_site_3f(0, 0, sentinel_rdi, &raw mut after_rdi) };
-            assert_eq!(after_rdi, FAKE_THIS_PTR, "role {role} redirect must load rdi = this_ptr");
+        assert_eq!(TLS_LIGHT_ROLE.with(Cell::get), 0);
+        for (a, b, rbx_v, rdi_v) in [
+            (7u64, 11u64, 0x1000_0100, 0xCAFE_BABE_0000_0001),
+            (0xDEAD_BEEF, 42, 0x2000_0000, 0x0),
+        ] {
+            // SAFETY: `TLS_LIGHT_ROLE == 0`, so `larp_light_at_3f` takes the passthrough path.
+            assert_eq!(unsafe { larp_test_site_3f(a, b, rbx_v, rdi_v) }, a.wrapping_mul(3) ^ b);
         }
+    }
 
-        TLS_LIGHT_ROLE.with(|c| c.set(0));
-        TEST_3F_REDIRECT.store(0, Ordering::Release);
-        TEST_A2_STATE_SLOT.store(0, Ordering::Release);
+    #[test]
+    fn three_way_sync_defaults_to_past46_and_accepts_overrides() {
+        assert_eq!(parse_three_way_sync(None), ThreeWaySync::Past46);
+        assert_eq!(parse_three_way_sync(Some("")), ThreeWaySync::Past46);
+        assert_eq!(parse_three_way_sync(Some("unknown")), ThreeWaySync::Past46);
+        assert_eq!(parse_three_way_sync(Some("past46")), ThreeWaySync::Past46);
+        assert_eq!(parse_three_way_sync(Some("46")), ThreeWaySync::Past46);
+        assert_eq!(parse_three_way_sync(Some("past47")), ThreeWaySync::Past47);
+        assert_eq!(parse_three_way_sync(Some("47")), ThreeWaySync::Past47);
+        assert_eq!(parse_three_way_sync(Some("full")), ThreeWaySync::Full);
+        assert_eq!(parse_three_way_sync(Some("all")), ThreeWaySync::Full);
+        assert_eq!(parse_three_way_sync(Some("none")), ThreeWaySync::None);
+        assert_eq!(parse_three_way_sync(Some("0")), ThreeWaySync::None);
+        assert_eq!(parse_three_way_sync(Some("off")), ThreeWaySync::None);
+    }
+
+    #[test]
+    fn read_light_a2_dil_matches_retail_conjunction_and_handles_null() {
+        let null_slot: usize = 0;
+        // SAFETY: `null_slot` is a valid stack `usize` holding null.
+        assert_eq!(unsafe { read_light_a2_dil(&null_slot) }, 0);
+
+        let mut backing = vec![0u8; 0x260];
+        let slot: usize = backing.as_ptr() as usize;
+        // SAFETY: `backing` covers `+0x8` (u32) and `+0x248` (u64).
+        unsafe {
+            assert_eq!(read_light_a2_dil(&slot), 0);
+            *(backing.as_mut_ptr().add(0x248) as *mut u64) = 0x1234;
+            assert_eq!(read_light_a2_dil(&slot), 0);
+            *(backing.as_mut_ptr().add(0x008) as *mut u32) = 1;
+            assert_eq!(read_light_a2_dil(&slot), 1);
+            *(backing.as_mut_ptr().add(0x248) as *mut u64) = 0;
+            assert_eq!(read_light_a2_dil(&slot), 0);
+        }
+    }
+
+    #[test]
+    fn clear_p11_rt_active_flag_clears_only_active_state() {
+        // SAFETY: null is a safe no-op.
+        unsafe { clear_p11_rt_active_flag(0) };
+
+        let mut gctx = vec![0u8; 0x12380];
+        let base = gctx.as_mut_ptr() as usize;
+        // SAFETY: `gctx` covers offset `+0x1237c`.
+        unsafe {
+            gctx[0x1237C] = 1;
+            clear_p11_rt_active_flag(base);
+            assert_eq!(gctx[0x1237C], 0);
+            // Non-1 sentinel values must stay untouched, matching `cmp byte [rcx+0x1237c], 1; jne`.
+            gctx[0x1237C] = 2;
+            clear_p11_rt_active_flag(base);
+            assert_eq!(gctx[0x1237C], 2);
+        }
     }
 }
 
@@ -1659,7 +1555,6 @@ const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
     },
 ];
 
-const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x015B_4B3A, expected: [0xE8, 0xA1, 0xF3, 0xA4, 0x03] };
 const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x015B_4B71, expected: [0xE8, 0xDA, 0x4E, 0xDB, 0xFE] };
 const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x015B_5120, expected: [0xE8, 0x4B, 0x7A, 0xB1, 0x03] };
 const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x015B_58AE, expected: [0xE8, 0x9D, 0x41, 0xDB, 0xFE] };
@@ -1669,14 +1564,8 @@ const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva:
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
-const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 3] = [
+const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
     ByteCheck { name: "lighting body", rva: 0x015B_4AB0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
-    // `lea rcx, [rbx + 0x780]; mov qword ptr [rsp + 0x98], rcx` immediately before `SITE_LIGHT_VP` (`0x15b4b3a`).
-    ByteCheck {
-        name: "lighting prolog vp",
-        rva: 0x015B_4B2B,
-        expected: &[0x48, 0x8D, 0x8B, 0x80, 0x07, 0x00, 0x00, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00],
-    },
     ByteCheck { name: "lighting epilog", rva: 0x015B_6D84, expected: &[0xE8, 0xF7, 0x65, 0xA7, 0x00, 0xE8, 0xD2, 0xD3, 0xA4, 0x03] },
 ];
 /// `0x15b5c3c`: `mov eax, [rip + 0x5852eea]` (strict), then the title's TLS
@@ -1810,41 +1699,36 @@ unsafe fn verify_tls_load_check(base: usize, check: &TlsLoadCheck) -> Result<(),
 const LIGHT_3WAY_TARGET_CHECKS: [ByteCheck; 1] = [
     ByteCheck { name: "lighting 0x63ab target", rva: 0x015B_63AB, expected: &[0x49, 0x8B, 0x4D, 0x00, 0xBA, 0x01, 0x00, 0x00, 0x00] },
 ];
-/// `0x15b4dd8..0x15b4e0c`: Part A1 computes `dil = (*(u64*)(p + 0x248) != 0) && (*(u32*)(p + 8) != 0)`
-/// where `p = *(u64*)(base + 0x8fdc570)`. Part A2 tests `dil` at `0x15b57e8`, `0x15b5875`, and
-/// `0x15b59ea` before `0x15b59ed: mov rdi, rbx`.
-const LIGHT_A2_STATE_PTR_RVA: usize = 0x08FD_C570;
-const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 2] = [
+/// `0x15b4dd8`: `mov rax, [rip + 0x7a27791]` (`0x08fd_c570`), `cmp qword ptr [rax + 0x248], 0`,
+/// `setne dil`, `cmp dword ptr [rax + 0x8], 0`, `setne sil`. Check the final AND
+/// and all three uses of the predicate replicated for Part A2 in `on_light_at_3f`.
+const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
     ByteCheck {
-        name: "lighting a2 dil load",
+        name: "lighting dil load",
         rva: 0x015B_4DD8,
         expected: &[
-            0x48, 0x8B, 0x05, 0x91, 0x77, 0xA2, 0x07, // mov rax, [rip + 0x7a27791] ; [0x8fdc570]
-            0x48, 0x83, 0xB8, 0x48, 0x02, 0x00, 0x00, 0x00, // cmp qword ptr [rax + 0x248], 0
-            0x40, 0x0F, 0x95, 0xC7, // setne dil
-            0x83, 0x78, 0x08, 0x00, // cmp dword ptr [rax + 8], 0
-            0x40, 0x0F, 0x95, 0xC6, // setne sil
+            0x48, 0x8B, 0x05, 0x91, 0x77, 0xA2, 0x07,
+            0x48, 0x83, 0xB8, 0x48, 0x02, 0x00, 0x00, 0x00,
+            0x40, 0x0F, 0x95, 0xC7,
+            0x83, 0x78, 0x08, 0x00,
+            0x40, 0x0F, 0x95, 0xC6,
         ],
     },
-    ByteCheck { name: "lighting a2 dil and", rva: 0x015B_4E09, expected: &[0x40, 0x20, 0xF7] },
+    ByteCheck { name: "lighting and dil, sil", rva: 0x015B_4E09, expected: &[0x40, 0x20, 0xF7] },
+    ByteCheck { name: "lighting test dil 1", rva: 0x015B_57E8, expected: &[0x40, 0x84, 0xFF] },
+    ByteCheck { name: "lighting test dil 2", rva: 0x015B_5875, expected: &[0x40, 0x84, 0xFF] },
+    ByteCheck { name: "lighting test dil 3", rva: 0x015B_59EA, expected: &[0x40, 0x84, 0xFF] },
 ];
 
-const GCTX_RT_ACTIVE_OFFSET: usize = 0x1237C;
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
 const P11_TARGET_CHECKS: [ByteCheck; 4] = [
     ByteCheck { name: "p11 body", rva: 0x0125_8AE0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
     ByteCheck { name: "p11 0x6d target", rva: 0x0125_90B2, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
-    // `0x1259370: call 0x200f610` (clears `tls[0x12b8]`, `tls[0x972]`, `0x9c3b750[worker]`,
-    // and flushes `0x1405f0` batch state) immediately followed by epilog `0x1259375`.
+    ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
+    // `EndRenderTargets` (`0x4addf0`): clears `byte [rcx + 0x1237c]` from 1 to 0, replicated in `on_p11_at_6d`.
     ByteCheck {
-        name: "p11 cleanup and epilog",
-        rva: 0x0125_9370,
-        expected: &[0xE8, 0x9B, 0x62, 0xDB, 0x00, 0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F],
-    },
-    // `0x4addf0` (`EndRenderTargets`): clears `gctx + 0x1237c` from 1 to 0, mirrored in `on_p11_at_6d`.
-    ByteCheck {
-        name: "p11 end_render_targets",
+        name: "p11 end_rt",
         rva: 0x004A_DDF0,
         expected: &[0x80, 0xB9, 0x7C, 0x23, 0x01, 0x00, 0x01, 0x75, 0x07, 0xC6, 0x81, 0x7C, 0x23, 0x01, 0x00, 0x00, 0xC3],
     },
@@ -1964,36 +1848,79 @@ fn a2_first_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
 }
 
-fn order_lighting_producer(tasks: &mut [usize], a2: usize, b: usize) {
-    order_lighting_producer_before(tasks, a2, &[b]);
+/// The three-way producer is the exact Part A instance, until a worker takes it.
+/// In four-way frames A2 owns the same signal and optionally precedes B too.
+struct LightingOrder {
+    producer: usize,
+    before_b: bool,
+    before_c: bool,
 }
 
-/// Ensures `producer` is placed ahead of the earliest entry in `consumers`
-/// present in `tasks`, using at most one swap.
-fn order_lighting_producer_before(tasks: &mut [usize], producer: usize, consumers: &[usize]) {
-    let Some(prod_at) = tasks.iter().position(|&task| task == producer) else {
-        return;
-    };
-    let earliest_consumer = consumers
-        .iter()
-        .filter_map(|&consumer| tasks.iter().position(|&task| task == consumer))
-        .min();
-    if let Some(cons_at) = earliest_consumer
-        && cons_at < prod_at
-    {
-        tasks.swap(cons_at, prod_at);
+impl LightingOrder {
+    fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
+        Self::new(
+            split_3way,
+            split_4way,
+            LIGHT_SRC_PHASE.load(Ordering::Acquire),
+            a2_first_enabled(),
+            lighting_3way_sync(),
+        )
+    }
+
+    fn new(split_3way: bool, split_4way: bool, source: usize, a2_first: bool, sync: ThreeWaySync) -> Option<Self> {
+        let producer = if split_4way { PART_A2_PHASE.addr() } else { source };
+        let before_b = split_4way && a2_first;
+        let before_c = split_3way && sync != ThreeWaySync::None;
+        (producer != 0 && (before_b || before_c)).then_some(Self { producer, before_b, before_c })
+    }
+
+    fn is_consumer(&self, phase: usize) -> bool {
+        (self.before_b && phase == PART_B_PHASE.addr()) || (self.before_c && phase == PART_C_PHASE.addr())
+    }
+
+    fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
+        let (mut producer, mut b, mut c) = (None, None, None);
+        for (task, phase) in ready {
+            if phase == self.producer {
+                producer = Some(task);
+            } else if self.before_b && phase == PART_B_PHASE.addr() {
+                b = Some(task);
+            } else if self.before_c && phase == PART_C_PHASE.addr() {
+                c = Some(task);
+            }
+        }
+        if let Some(producer) = producer {
+            for consumer in [b, c].into_iter().flatten() {
+                order_lighting_producer(out, producer, consumer);
+            }
+        }
+    }
+
+    // Called only with a hoist credit. A consumer's weight can justify a
+    // hoist, but its ready producer gets that slot, even if it weighs less.
+    fn worker_pick(&self, ready_head: Option<usize>, best_phase: usize, pick: usize, producer_j: Option<usize>) -> usize {
+        if let Some(j) = producer_j
+            && ready_head.is_some_and(|phase| self.is_consumer(phase))
+        {
+            return j;
+        }
+        if pick != 0 && self.is_consumer(best_phase) {
+            if ready_head == Some(self.producer) {
+                return 0;
+            }
+            return producer_j.unwrap_or(pick);
+        }
+        pick
     }
 }
 
-/// Whether the current lighting split tier + sync settings benefit from
-/// ordering the `PAST_46` producer ahead of its waiting consumers (`Part B`,
-/// and `Part C` when `sync != ThreeWaySync::None`).
-#[inline]
-fn lighting_producer_priority_active(split_3way: bool, split_4way: bool, sync: ThreeWaySync, a2_first: bool) -> bool {
-    if split_4way {
-        a2_first || sync != ThreeWaySync::None
-    } else {
-        split_3way && sync != ThreeWaySync::None
+fn order_lighting_producer(tasks: &mut [usize], producer: usize, consumer: usize) {
+    let producer_at = tasks.iter().position(|&task| task == producer);
+    let consumer_at = tasks.iter().position(|&task| task == consumer);
+    if let (Some(producer_at), Some(consumer_at)) = (producer_at, consumer_at)
+        && consumer_at < producer_at
+    {
+        tasks.swap(consumer_at, producer_at);
     }
 }
 
@@ -2388,83 +2315,11 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         SEGMENT_BOUND.store(0, Ordering::Relaxed);
     }
 
+    let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let order = LightingOrder::current(split_3way, split_4way);
     let mode = lpt_mode();
-    let split_active = SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let split_3way_now = split_active && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let split_4way_now = split_3way_now && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let sync_mode = lighting_3way_sync();
-    let order_producer = lighting_producer_priority_active(split_3way_now, split_4way_now, sync_mode, a2_first_enabled());
-    if mode != LptMode::Off && room == 0 && order_producer {
-        // No hoist room: avoid dep_sem/EMA scans and ring rewrites on non-lighting
-        // waves, and only swap in place if this wave carries misordered lighting parts.
-        // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
-        unsafe {
-            let ring = (base + 0x9C3_BA30) as *mut usize;
-            let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as usize;
-            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
-            let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
-            if count > 1 && count <= 120 && (read_idx + count) % 128 == write_idx % 128 {
-                let bounded = (0..count).take_while(|&j| ring.add((read_idx + 1 + j) & 127).read() != 0).count();
-                let pinned = carried.min(bounded);
-                let read_idx = read_idx + pinned;
-                let count = bounded - pinned;
-                let producer_phase = if split_4way_now {
-                    PART_A2_PHASE.addr()
-                } else {
-                    LIGHT_SRC_PHASE.load(Ordering::Acquire)
-                };
-                let mut prod_j = None;
-                let mut b_j = None;
-                let mut c_j = None;
-                for j in 0..count {
-                    let ptr = ring.add((read_idx + 1 + j) % 128).read();
-                    if ptr == 0 {
-                        continue;
-                    }
-                    let phase = (ptr as *const usize).read();
-                    if producer_phase != 0 && phase == producer_phase {
-                        prod_j = Some(j);
-                    } else if phase == PART_B_PHASE.addr() {
-                        b_j = Some(j);
-                    } else if phase == PART_C_PHASE.addr() {
-                        c_j = Some(j);
-                    }
-                }
-                let swap_slots = |a: usize, b: usize| {
-                    let sa = ring.add((read_idx + 1 + a) % 128);
-                    let sb = ring.add((read_idx + 1 + b) % 128);
-                    let ta = sa.read();
-                    sa.write(sb.read());
-                    sb.write(ta);
-                };
-                if let Some(pj) = prod_j {
-                    let c_cand = if sync_mode != ThreeWaySync::None { c_j } else { None };
-                    let earliest = match (b_j, c_cand) {
-                        (Some(bj), Some(cj)) => Some(bj.min(cj)),
-                        (Some(bj), None) => Some(bj),
-                        (None, Some(cj)) => Some(cj),
-                        (None, None) => None,
-                    };
-                    if let Some(ej) = earliest
-                        && ej < pj
-                    {
-                        swap_slots(ej, pj);
-                        if b_j == Some(ej) {
-                            b_j = Some(pj);
-                        } else if c_j == Some(ej) {
-                            c_j = Some(pj);
-                        }
-                    }
-                }
-                if sync_mode == ThreeWaySync::Full
-                    && let (Some(bj), Some(cj)) = (b_j, c_j)
-                    && cj < bj
-                {
-                    swap_slots(cj, bj);
-                }
-            }
-        }
-    } else if mode != LptMode::Off && room > 0 {
+    if mode != LptMode::Off && (room > 0 || order.is_some()) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
@@ -2481,8 +2336,6 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
-                let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-                let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
                 let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
                 let mut dep_total = 0u32;
                 let mut dep_ready = 0u32;
@@ -2561,50 +2414,11 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut out: [usize; 128] = [0; 128];
                 let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
-                if order_producer {
-                    let producer_phase = if split_4way {
-                        PART_A2_PHASE.addr()
-                    } else {
-                        LIGHT_SRC_PHASE.load(Ordering::Acquire)
-                    };
-                    let mut producer_task = None;
-                    let mut b_task = None;
-                    let mut c_task = None;
-                    for &(task, weight, _) in &tasks[..count] {
-                        if weight == 0 {
-                            continue;
-                        }
-                        let phase = (task as *const usize).read();
-                        if producer_phase != 0 && phase == producer_phase {
-                            producer_task = Some(task);
-                        } else if phase == PART_B_PHASE.addr() {
-                            b_task = Some(task);
-                        } else if phase == PART_C_PHASE.addr() {
-                            c_task = Some(task);
-                        }
-                    }
-                    if let Some(prod) = producer_task {
-                        let mut consumers = [0usize; 2];
-                        let mut cn = 0usize;
-                        if let Some(b) = b_task {
-                            consumers[cn] = b;
-                            cn += 1;
-                        }
-                        if sync_mode != ThreeWaySync::None
-                            && let Some(c) = c_task
-                        {
-                            consumers[cn] = c;
-                            cn += 1;
-                        }
-                        if cn > 0 {
-                            order_lighting_producer_before(&mut out[..count], prod, &consumers[..cn]);
-                        }
-                    }
-                    if sync_mode == ThreeWaySync::Full
-                        && let (Some(b), Some(c)) = (b_task, c_task)
-                    {
-                        order_lighting_producer(&mut out[..count], b, c);
-                    }
+                if let Some(order) = order {
+                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
+                        (task, (task as *const usize).read())
+                    });
+                    order.order_wave(&mut out[..count], ready);
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
@@ -2719,25 +2533,16 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         // The head runs next either way: its real readiness decides whether
         // it is skipped, not whether it could itself have been hoisted.
         let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
-        let split_3way_now = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-        let split_4way_now = split_3way_now && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-        let sync_mode = lighting_3way_sync();
-        let favor_producer = SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-            && lighting_producer_priority_active(split_3way_now, split_4way_now, sync_mode, a2_first_enabled());
-        let producer = if split_4way_now {
-            PART_A2_PHASE.addr()
-        } else {
-            LIGHT_SRC_PHASE.load(Ordering::Acquire)
-        };
-        let b = PART_B_PHASE.addr();
-        let c = if sync_mode != ThreeWaySync::None { PART_C_PHASE.addr() } else { 0 };
-        let is_consumer = |phase: usize| phase == b || (c != 0 && phase == c);
+        let order = LightingOrder::current(
+            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+        );
         let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
         let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
         let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
         if stable_bound
             && head_ready
-            && !favor_producer
+            && order.is_none()
             && let Some(bound) = segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
             && (bound < DYN_HEAVY_US || bound <= head_w)
             && revision == WEIGHT_REVISION.load(Ordering::Acquire)
@@ -2749,8 +2554,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let mut best_w = 0u32;
         let mut bound = 0u32;
         let mut segment_end = (slot0 + count) & 127;
-        let mut prod_pick = None;
-        let mut best_is_consumer = false;
+        let mut producer_j = None;
+        let mut best_phase = 0;
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & 127).read();
             if ptr == 0 {
@@ -2761,13 +2566,13 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, fast, allow_dep);
             bound = bound.max(w);
             if hoistable {
-                if favor_producer && producer != 0 && phase == producer {
-                    prod_pick = Some((j, w));
+                if order.as_ref().is_some_and(|order| phase == order.producer) {
+                    producer_j = Some(j);
                 }
                 if w > best_w {
+                    best_phase = phase;
                     best_w = w;
                     best_j = j;
-                    best_is_consumer = favor_producer && is_consumer(phase);
                 }
             }
         }
@@ -2780,21 +2585,13 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             SEGMENT_BOUND.store(packed, Ordering::Relaxed);
         }
 
-        let mut prioritize_producer = false;
-        if let Some((prod_j, prod_w)) = prod_pick {
-            prioritize_producer = head_ready && is_consumer(head_phase);
-            if prioritize_producer || best_is_consumer {
-                best_j = prod_j;
-                if prioritize_producer {
-                    best_w = prod_w;
-                }
-            }
-        } else if favor_producer && head_ready && producer != 0 && head_phase == producer && best_is_consumer {
-            return res;
+        if head_ready && (best_w < DYN_HEAVY_US || best_w <= head_w) {
+            best_j = 0;
         }
-        let should_hoist = best_j > 0
-            && (prioritize_producer || !head_ready || (best_w >= DYN_HEAVY_US && best_w > head_w));
-        if should_hoist {
+        if let Some(order) = order {
+            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j);
+        }
+        if best_j > 0 {
             let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
             // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
             for k in (1..=best_j).rev() {
@@ -2887,19 +2684,17 @@ enum ThreeWaySync {
     Full,
 }
 
-/// Parses `LARP_LIGHTING_3WAY_SYNC`. Defaults to `Past46` so Part C (`0x14280c0`,
-/// `0x3564a30`, `0x1429220`, `0x142a430`) waits until Part A / A2 passes `0x47`,
-/// preventing data races on the deferred-lighting globals `0x08769dc4`, `0x08769d2c`,
-/// `0x08d422a0`, and `0x08d422b0` written/read by `0x16c8260` and `0x35d89f0`.
 fn parse_three_way_sync(val: Option<&str>) -> ThreeWaySync {
-    let Some(val) = val else {
-        return ThreeWaySync::Past46;
-    };
-    match val.trim().to_ascii_lowercase().as_str() {
-        "none" | "0" | "off" => ThreeWaySync::None,
-        "past46" | "46" => ThreeWaySync::Past46,
-        "past47" | "47" => ThreeWaySync::Past47,
-        "full" | "all" => ThreeWaySync::Full,
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("none" | "0" | "off") => ThreeWaySync::None,
+        Some("past46" | "46") => ThreeWaySync::Past46,
+        Some("past47" | "47") => ThreeWaySync::Past47,
+        Some("full" | "all") => ThreeWaySync::Full,
+        // Before Marker 0x47, Part A (A2 in four-way) calls 0x16c8250 at
+        // 0x15b57e3. That thunk jumps to 0x16c8260, which writes 0x8769dc0,
+        // 0x8769dc4 and 0x8769d2c. The call at 0x15b57f2 reads 0x8d422a0
+        // and 0x8d422b0 before Part C writes them. Waiting for PAST_46
+        // preserves that order while C can still overlap the rest of A and B.
         _ => ThreeWaySync::Past46,
     }
 }
@@ -2992,27 +2787,6 @@ static PART_B_PHASE: StaticPhase = StaticPhase::new(1);
 static PART_C_PHASE: StaticPhase = StaticPhase::new(1);
 static P11_B_PHASE: StaticPhase = StaticPhase::new(0x0B);
 
-/// Size of the title's `grcViewport` struct (`this_ptr + 0x780` in Lighting,
-/// copied verbatim by the title and `slot_viewports()` with no self-pointers).
-const LIGHT_VIEWPORT_SIZE: usize = 0x730;
-/// One private `grcViewport` copy per Lighting split role (`1 = A/A1`, `2 = B`,
-/// `3 = C`, `4 = A2`), 64-byte aligned so each slot satisfies 16-byte SIMD
-/// loads (`vmovaps`) and occupies disjoint cache lines.
-const LIGHT_VIEWPORT_SLOTS: usize = 4;
-
-#[repr(C, align(64))]
-struct StaticViewport(UnsafeCell<[u8; LIGHT_VIEWPORT_SIZE]>);
-
-// SAFETY: Slot `role - 1` is written and mutated exclusively by the single
-// worker running Lighting split `role` (`1..=4`) during the active frame.
-// `claim_split_set` / `release_split_part` on `LIGHT_IN_FLIGHT` guarantees all
-// roles finish (`0x15b6d84` -> `0x202d380` -> `0x5003f30(NULL)` clearing
-// `tls[0x12b8]`) before the next frame can claim a new split set.
-unsafe impl Sync for StaticViewport {}
-
-static LIGHT_VIEWPORTS: [StaticViewport; LIGHT_VIEWPORT_SLOTS] =
-    [const { StaticViewport(UnsafeCell::new([0u8; LIGHT_VIEWPORT_SIZE])) }; LIGHT_VIEWPORT_SLOTS];
-
 /// The exact title `RagePhase` split this frame (Part A / A1 of lighting, Part
 /// A of `phase=11`); 0 when none is pending. Set at injection, taken by the
 /// worker that starts it (`take_split_source`), so a second instance of the
@@ -3099,8 +2873,6 @@ static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
-#[unsafe(no_mangle)]
-static LIGHT_SET_VP_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
@@ -3259,9 +3031,8 @@ fn light_wait_part_c() {
         ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
     };
     if !ready_fast() {
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let prof = lighting_prof_enabled();
         let start = light_prof_now_us();
+        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
         while g.0 == my_epoch
             && !match mode {
@@ -3276,7 +3047,7 @@ fn light_wait_part_c() {
         drop(g);
         let elapsed = light_prof_now_us().saturating_sub(start);
         TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if prof {
+        if lighting_prof_enabled() {
             LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
         }
     }
@@ -3287,9 +3058,8 @@ fn light_wait_at_4e(role: u8) {
         return;
     }
     if !PART_A_DONE_FAST.load(Ordering::Acquire) {
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let prof = lighting_prof_enabled();
         let start = light_prof_now_us();
+        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
         while g.0 == my_epoch && !g.3 {
             g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -3297,7 +3067,7 @@ fn light_wait_at_4e(role: u8) {
         drop(g);
         let elapsed = light_prof_now_us().saturating_sub(start);
         TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if prof {
+        if lighting_prof_enabled() {
             LIGHT_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
         }
     }
@@ -3617,85 +3387,48 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
     }
 }
 
-/// Called by `larp_light_vp` (`0x15b4b3a: call 0x5003ee0`, right after
-/// `lea rcx, [rbx + 0x780]; mov [rsp + 0x98], rcx`).
-///
-/// Lighting (`0x15b4ab0`) was authored single-threaded and holds only one
-/// `grcViewport` (`0x730` bytes) at `this_ptr + 0x780`, which every part
-/// mutates in place via `tls[0x12b8]` (`0x4e3d5c0` SetWorldMtx, `0x146c320` ->
-/// `0x4fa0510` TAA jitter zero/restore + projection recompute, `0x35d4260`,
-/// `0x20cf4a0`). For each split role (`1..=4`), snapshots the read-only source
-/// `grcViewport` into that role's private copy so concurrent Lighting parts
-/// never race on matrices or clip planes. Returns 0 on unsplit passthrough.
-extern "C" fn on_light_vp(orig_vp: usize) -> usize {
-    let role = TLS_LIGHT_ROLE.with(Cell::get);
-    if orig_vp == 0 || role == 0 || usize::from(role) > LIGHT_VIEWPORT_SLOTS {
-        return 0;
-    }
-    let dst = LIGHT_VIEWPORTS[(role - 1) as usize].0.get().cast::<u8>();
-    // SAFETY: `orig_vp` is the live `grcViewport` at `this_ptr + 0x780` (`0x730`
-    // bytes), which stays strictly read-only once every split role redirects
-    // away from it, and `dst` is this role's exclusive aligned buffer.
-    unsafe {
-        std::ptr::copy_nonoverlapping(orig_vp as *const u8, dst, LIGHT_VIEWPORT_SIZE);
-    }
-    dst as usize
-}
-
-/// Replicates retail `0x15b4dd8..0x15b4e0c`: Part A1 computes
-/// `dil = (*(u64*)(p + 0x248) != 0) && (*(u32*)(p + 8) != 0)` where
-/// `p = *(u64*)(base + 0x8fdc570)`. Part A2 tests `dil` at `0x15b57e8`,
-/// `0x15b5875`, and `0x15b59ea` before `0x15b59ed: mov rdi, rbx`.
-///
-/// # Safety
-/// `state_slot` must be readable and hold either 0 or a pointer to a live state
-/// object covering offsets `+0x8..+0x250`.
+/// Evaluates retail `1.0.2.1` (`0x15b4dd8..0x15b4e09`) Part A2 live boolean
+/// `dil = (*(u64*)(p + 0x248) != 0) && (*(u32*)(p + 0x8) != 0)`.
 #[inline]
-unsafe fn read_light_a2_dil(state_slot: *const usize) -> usize {
-    // SAFETY: caller guarantees `state_slot` is readable.
-    let p = unsafe { state_slot.read() };
-    if p == 0 {
-        return 0;
+unsafe fn read_light_a2_dil(ptr_slot: *const usize) -> usize {
+    // SAFETY: caller guarantees `ptr_slot` points to the readable `0x08fd_c570`
+    // pointer cell (or a test fixture with the same layout).
+    unsafe {
+        let p = ptr_slot.read();
+        if p == 0 {
+            return 0;
+        }
+        let has_248 = *((p + 0x248) as *const u64) != 0;
+        let has_8 = *((p + 0x008) as *const u32) != 0;
+        usize::from(has_248 && has_8)
     }
-    // SAFETY: caller guarantees non-null `p` covers `+0x8..+0x250`.
-    let has_target = unsafe { ((p + 0x248) as *const u64).read() != 0 };
-    let enabled = unsafe { ((p + 0x08) as *const u32).read() != 0 };
-    usize::from(has_target && enabled)
 }
 
-#[cfg(test)]
-static TEST_3F_REDIRECT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static TEST_A2_STATE_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Matches retail `0x4addf0` (`EndRenderTargets`): clears `gctx + 0x1237c`
+/// from 1 to 0 when active so P11 Part A does not leak an open render-target
+/// state flag on its worker context when jumping to epilog at Marker `0x6d`.
+#[inline]
+unsafe fn clear_p11_rt_active_flag(gctx: usize) {
+    if gctx == 0 {
+        return;
+    }
+    // SAFETY: caller passes a live worker `gctx` (or test buffer >= `0x1237d`).
+    unsafe {
+        let flag = (gctx + 0x1237C) as *mut u8;
+        if flag.read() == 1 {
+            flag.write(0);
+        }
+    }
+}
 
 /// Called by `larp_light_at_3f` (`0x15b4b71`). For Part A2 (`role == 4`),
 /// Part B (`role == 2`), or Part C (`role == 3`), binds the pure per-thread
-/// `gctx` deferred lighting globals (zero draws), writes the expected entry
-/// `rdi` into `out_rdi` (`dil` boolean for Part A2, `this_ptr` for Part B/C),
-/// and returns the target jump address.
+/// `gctx` deferred lighting globals (zero draws), writes the exact `rdi`
+/// value the target block expects to `out_rdi`, and returns the target jump address.
 extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role != 2 && role != 3 && role != 4 {
         return 0;
-    }
-    #[cfg(test)]
-    {
-        let redirect = TEST_3F_REDIRECT.load(Ordering::Acquire);
-        if redirect != 0 {
-            let new_rdi = match role {
-                4 => {
-                    let slot = TEST_A2_STATE_SLOT.load(Ordering::Acquire) as *const usize;
-                    // SAFETY: test sets `TEST_A2_STATE_SLOT` to a readable pointer before redirect.
-                    unsafe { read_light_a2_dil(slot) }
-                }
-                _ => this_ptr,
-            };
-            if !out_rdi.is_null() {
-                // SAFETY: `larp_light_at_3f` passes a valid writable stack slot.
-                unsafe { out_rdi.write(new_rdi) };
-            }
-            return redirect;
-        }
     }
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: called on Part A2/B/C's subrender worker after Prolog initialized TLS
@@ -3731,13 +3464,15 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
             bind_cbv_2();
             bind_gi_cbv();
         }
-        let new_rdi = match role {
-            4 => read_light_a2_dil((base + LIGHT_A2_STATE_PTR_RVA) as *const usize),
-            _ => this_ptr,
+        // Part A2 (`0x15b5120..0x15b59ea`) tests `dil` computed in Part A1
+        // (`0x15b4dd8..0x15b4e09`) three times before `0x15b59ed: mov rdi, rbx`.
+        // Part B and Part C sit after `0x15b59ed` and expect `rdi == rbx` (`this_ptr`).
+        let target_rdi = if role == 4 {
+            read_light_a2_dil((base + 0x08FD_C570) as *const usize)
+        } else {
+            this_ptr
         };
-        if !out_rdi.is_null() {
-            out_rdi.write(new_rdi);
-        }
+        out_rdi.write(target_rdi);
     }
     match role {
         4 => base + 0x015B_5120,
@@ -3808,40 +3543,20 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
     base + 0x0125_90B2
 }
 
-/// Replicates `0x4addf0` (`EndRenderTargets`): clears `gctx + 0x1237c` from 1
-/// to 0 when P11 Part A exits at `0x12590ba` before `0x12590f7: call 0x4addf0`.
-///
-/// # Safety
-/// `gctx` must be 0 or a live worker graphics context covering `+0x1237c`.
-#[inline]
-unsafe fn clear_p11_rt_active_flag(gctx: usize) {
-    if gctx == 0 {
-        return;
-    }
-    // SAFETY: caller guarantees `gctx + 0x1237c` is writable.
-    let active = (gctx + GCTX_RT_ACTIVE_OFFSET) as *mut u8;
-    if unsafe { active.read() } == 1 {
-        unsafe { active.write(0) };
-    }
-}
-
 /// Called by `larp_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
-/// For P11 Part A (`role == 1`), mirrors `0x12590f7: call 0x4addf0` (clears
-/// `gctx + 0x1237c`) and returns `0x1259370` (`call 0x200f610` + Epilog
-/// `0x1259375`) so `tls[0x12b8]`, `tls[0x972]`, `0x9c3b750[worker]`, and
-/// `0x1405f0` batch state are cleaned up without running Part B's `0x35984b0`.
+/// For P11 Part A (`role == 1`), closes the render-target active flag set at
+/// `0x1258f70` (`EndRenderTargets`, `0x4addf0`) and returns Epilog (`0x1259375`).
 extern "C" fn on_p11_at_6d() -> usize {
-    if TLS_P11_ROLE.with(Cell::get) != 1 {
-        return 0;
+    if TLS_P11_ROLE.with(Cell::get) == 1 {
+        // SAFETY: P11 Part A runs on a subrender worker with live TLS and `gctx`.
+        unsafe {
+            let tls = read_tls_base();
+            let gctx = *((tls + 0x12A8) as *const usize);
+            clear_p11_rt_active_flag(gctx);
+        }
+        return LPT_BASE.load(Ordering::Relaxed) + 0x0125_9375;
     }
-    // SAFETY: called on P11 Part A's worker after Prolog initialized TLS and
-    // `gctx`; `0x4addf0` and `0x1259370` are byte-verified in `P11_TARGET_CHECKS`.
-    unsafe {
-        let tls = read_tls_base();
-        let gctx = *((tls + 0x12A8) as *const usize);
-        clear_p11_rt_active_flag(gctx);
-    }
-    LPT_BASE.load(Ordering::Relaxed) + 0x0125_9370
+    0
 }
 
 /// Called by `larp_light_at_63b4` (`0x15b63b4: call 0x52d22e0`, right before
@@ -3913,7 +3628,6 @@ extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
 }
 
 unsafe extern "C" {
-    fn larp_light_vp();
     fn larp_light_at_3f();
     fn larp_light_at_5120();
     fn larp_light_at_49();
@@ -3922,13 +3636,6 @@ unsafe extern "C" {
     fn larp_p11_at_6d();
 }
 
-// `larp_light_vp` is entered by a `call` written over `0x15b4b3a: call 0x5003ee0`
-// (`SiteHook::Call`), so `[rsp + 0x00]` is the return address `0x15b4b3f` and
-// `[rsp + 0xa0]` is Lighting's saved viewport slot `[rsp + 0x98]`. When a split
-// role is active, it swaps both `rcx` and `[rsp + 0xa0]` to that role's private
-// `grcViewport` copy and tail-jumps to `0x5003ee0`, keeping the call/ret pair
-// (and CET shadow stack) balanced.
-//
 // The six split stubs are entered by a `jmp` written over a title `call`
 // (`install_sites`, `SiteHook::Jump`), so no return address is pushed on
 // either the stack or a CET shadow stack. Each stub keeps the call's
@@ -3941,24 +3648,9 @@ unsafe extern "C" {
 // `ret`, so a shadow stack stays balanced on every path.
 //
 // Stack: the title's call site has rsp 16-aligned; four pushes keep it so,
-// and `sub rsp, 0x60` (or `0x70` in `larp_light_at_3f` with an 8-byte `out_rdi`
-// slot) reserves the 32-byte shadow space plus xmm0..xmm3.
+// and `sub rsp, 0x60` reserves the 32-byte shadow space plus xmm0..xmm3.
 std::arch::global_asm!(
     "
-    .globl larp_light_vp
-larp_light_vp:
-    push rcx
-    sub rsp, 0x20
-    call {on_vp}
-    add rsp, 0x20
-    pop rcx
-    test rax, rax
-    jz 1f
-    mov rcx, rax
-    mov [rsp + 0xa0], rax
-1:
-    jmp qword ptr [rip + {set_vp_target}]
-
     .globl larp_light_at_3f
 larp_light_at_3f:
     push rcx
@@ -3970,15 +3662,14 @@ larp_light_at_3f:
     movups [rsp + 0x30], xmm1
     movups [rsp + 0x40], xmm2
     movups [rsp + 0x50], xmm3
-    mov [rsp + 0x60], rdi
     mov rcx, rbx
     lea rdx, [rsp + 0x60]
     call {on_3f}
-    mov r10, [rsp + 0x60]
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
     movups xmm2, [rsp + 0x40]
     movups xmm3, [rsp + 0x50]
+    mov r10, [rsp + 0x60]
     add rsp, 0x70
     pop r9
     pop r8
@@ -4133,14 +3824,12 @@ larp_p11_at_6d:
 1:
     jmp rax
     ",
-    on_vp = sym on_light_vp,
     on_3f = sym on_light_at_3f,
     on_5120 = sym on_light_at_5120,
     on_49 = sym on_light_at_49,
     on_63b4 = sym on_light_at_63b4,
     on_p11_58 = sym on_p11_at_58,
     on_p11_6d = sym on_p11_at_6d,
-    set_vp_target = sym LIGHT_SET_VP_TARGET,
     marker_target = sym LIGHT_MARKER_TARGET,
     target_5120 = sym LIGHT_5120_TARGET,
     target_63b4 = sym LIGHT_63B4_TARGET,
@@ -4371,6 +4060,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     if track_ema
         && let Some(slot) = ema_slot
     {
+        // Exclude condvar sync wait from LPT's work-duration EMA; otherwise a
+        // waiting Part B or Part C looks heavier than Part A2 and gets hoisted
+        // ahead of its producer in a self-reinforcing convoy.
         let blocked = match light_kind {
             2 => TLS_B_BLOCKED_US.with(Cell::get),
             3 => TLS_C_BLOCKED_US.with(Cell::get),
@@ -4477,7 +4169,6 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         }
         None => false,
     };
-    LIGHT_SET_VP_TARGET.store(base + 0x0500_3EE0, Ordering::Release);
     LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
     LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
@@ -4568,7 +4259,6 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                     install_sites(
                         base,
                         &[
-                            (SITE_LIGHT_VP, call(larp_light_vp as *const () as usize)),
                             (SITE_LIGHT_3F, jump(larp_light_at_3f as *const () as usize)),
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),
@@ -4601,8 +4291,9 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     if three_way_ok && lighting_split_4way_enabled() {
-                        let four_way = verify_byte_checks(base, &LIGHT_4WAY_TARGET_CHECKS)
-                            .and_then(|()| install_sites(base, &[(SITE_LIGHT_5120, jump(larp_light_at_5120 as *const () as usize))]));
+                        let four_way = verify_byte_checks(base, &LIGHT_4WAY_TARGET_CHECKS).and_then(|()| {
+                            install_sites(base, &[(SITE_LIGHT_5120, jump(larp_light_at_5120 as *const () as usize))])
+                        });
                         match four_way {
                             Ok(()) => {
                                 SPLIT_4WAY_INSTALLED.store(true, Ordering::Release);

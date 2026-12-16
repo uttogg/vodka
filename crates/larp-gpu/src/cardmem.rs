@@ -260,12 +260,12 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+/// look that gave them, plus copies and card-side slabs admitted since. Ask
+/// the system on the first call of a frame and after [`HELD`] where none begins.
+fn look() -> (Option<Figures>, u64, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
-    (l.figures, l.heaps)
+    (l.figures, l.heaps, l.placed.saturating_add(l.slab_bytes()))
 }
 
 fn refresh_look(l: &mut Look) {
@@ -278,9 +278,14 @@ fn refresh_look(l: &mut Look) {
     l.reset_sample(figures, heaps);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// A zero budget gives no pressure signal. Keep the raw sample for accounting.
+fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
+    card.filter(|f| f.budget != 0)
 }
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
@@ -649,7 +654,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
-    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    // Without a usable budget, keep the pool size and count real refusals.
+    let next_budget = pressure_figures(card)
+        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
@@ -792,14 +799,22 @@ pub fn texture_drop_status() -> String {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps and card-side copy slabs grew by since the frame's look,
-/// stays at or under the target. With no figures, they may.
+/// heap growth, admitted copies and card-side copy slabs since the last look,
+/// stays within the target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
-    let Some(f) = l.figures else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
-    f.used.saturating_add(grown).saturating_add(l.slab_bytes()).saturating_add(bytes) <= f.target()
+    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), bytes)
+}
+
+/// [`may_grow`] given the look (figures, heaps' bytes at it, copies and slabs
+/// admitted since) and the heaps' bytes now.
+fn may_grow_after((figures, at_look, placed): (Option<Figures>, u64, u64), heaps: Option<u64>, bytes: u64) -> bool {
+    let Some(f) = figures else { return true };
+    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(at_look));
+    fits_growth(f.target(), f.used, placed, grown, bytes)
+}
+
+fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, bytes: u64) -> bool {
+    u128::from(used) + u128::from(placed) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
 }
 
 /// VRAM reservation for a new card-side heap (`crate::ownedslab`). Held in
@@ -839,7 +854,7 @@ fn account_slab_in(l: &mut Look, bytes: u64) -> u64 {
 fn reserve_slab_in(l: &mut Look, texheap_now: u64, bytes: u64) -> Option<u64> {
     if let Some(f) = l.figures {
         let grown = texheap_now.saturating_sub(l.heaps);
-        if f.used.saturating_add(grown).saturating_add(l.slab_bytes()).saturating_add(bytes) > f.target() {
+        if !fits_growth(f.target(), f.used, l.placed.saturating_add(l.slab_bytes()), grown, bytes) {
             return None;
         }
     }
@@ -1149,6 +1164,39 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn zero_budget_skips_pressure_sampling_but_keeps_refusals() {
+        let invalid = Figures { budget: 0, system: 0, used: 4 * GIB };
+        let sample = pressure_figures(Some(invalid));
+        assert!(sample.is_none());
+        assert_eq!(shortage(7, 2, GIB, sample.map(|f| f.target())), 7);
+        let valid = Figures { budget: 3 * GIB, system: 3 * GIB, ..invalid };
+        assert!(pressure_figures(Some(valid)).is_some_and(|f| f.used > f.target()));
+    }
+
+    #[test]
+    fn growth_counts_copies_since_sample() {
+        assert!(fits_growth(100, 70, 10, 15, 5));
+        assert!(!fits_growth(100, 70, 10, 15, 6));
+        assert!(fits_growth(100, 70, 0, 15, 6));
+        assert!(!fits_growth(u64::MAX, u64::MAX, 1, 0, 1));
+    }
+
+    #[test]
+    fn heap_growth_check_counts_copies_admitted_since_the_look() {
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
+        let room = f.target() - f.used;
+        // 64 MiB of heap growth since the look, and copies admitted since.
+        let grown = 64 << 20;
+        let at_look = GIB;
+        let heaps = Some(at_look + grown);
+        assert!(may_grow_after((Some(f), at_look, 0), heaps, room - grown));
+        assert!(!may_grow_after((Some(f), at_look, 1), heaps, room - grown));
+        assert!(may_grow_after((Some(f), at_look, 1), heaps, room - grown - 1));
+        // No figures: the system reports none, so growth is allowed.
+        assert!(may_grow_after((None, at_look, u64::MAX), heaps, u64::MAX));
+    }
 
     #[cfg(windows)]
     #[test]
