@@ -967,7 +967,7 @@ pub(crate) fn report(frames: f64) {
     let [copies, copy_bytes] = crate::shadow::uploaded_copies();
     tracing::debug!(
         "  buffer objects: now {alive} in the class ({:.1} MB), {used} of them used, {copies} \
-         copies holding {:.1} MB of the card's memory (each on 64 KiB); {left} registered that left the class ({:.1} \
+         copies holding {:.1} MB of host buffer memory (VRAM/L0, each on 64 KiB); {left} registered that left the class ({:.1} \
          MB); per frame created in the write-combined heap {:.1} ({:.2} MB), in the coherent heap {:.1} ({:.2} MB); \
          registered by the API's creation {:.1}, at the creation's return {:.1}; candidates left out: a GPU-write bind \
          {:.1}, the readback mark {:.1}, memory elsewhere {:.1}, readback objects (the GPU's) {:.1}; released {:.1}; since \

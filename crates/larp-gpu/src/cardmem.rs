@@ -144,15 +144,38 @@ impl Figures {
     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
     /// whole within the margin. Past the budget, allow both near-band
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals -
-    /// capped on a tight-budget card ([`over_budget_floor`]), where past
-    /// the budget is the normal state and the nearest band would otherwise
-    /// stay thinned for the whole session.
+    /// graduated on a tight-budget card ([`over_budget_policy`]), where mild
+    /// overruns hold [`CARD_OVER_MOST`] (#2766) while deep physical-VRAM
+    /// overruns (`> 512 MiB` / `> 1024 MiB` past budget) step to level 3 / 4.
     fn pressure_floor(&self) -> u32 {
-        self.pressure_floor_capped(over_budget_floor(self.budget))
+        self.pressure_floor_with(over_budget_policy(self.budget))
     }
 
-    /// [`Self::pressure_floor`] with the level the card past its budget asks
-    /// for given: [`MOST_PRESSURE`] by default, [`CARD_OVER_MOST`] capped.
+    fn pressure_floor_with(&self, policy: OverBudgetPolicy) -> u32 {
+        if self.over_budget() {
+            match policy {
+                OverBudgetPolicy::Uncapped => MOST_PRESSURE,
+                OverBudgetPolicy::Capped => CARD_OVER_MOST,
+                OverBudgetPolicy::Graduated => {
+                    let excess = self.used.saturating_sub(self.budget);
+                    if excess > SEVERE_OVER_L4 {
+                        MOST_PRESSURE
+                    } else if excess > SEVERE_OVER_L3 {
+                        3
+                    } else {
+                        CARD_OVER_MOST
+                    }
+                }
+            }
+        } else if self.budget != 0 && self.used > self.target() {
+            CARD_OVER_MOST
+        } else {
+            0
+        }
+    }
+
+    /// [`Self::pressure_floor`] with a fixed over-budget ceiling (`#[cfg(test)]`).
+    #[cfg(test)]
     fn pressure_floor_capped(&self, over_budget: u32) -> u32 {
         if self.over_budget() {
             over_budget
@@ -401,41 +424,93 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 
-/// The pressure floor of a card past its budget with no refusals, for the
-/// run. Since v0.7.2 (#1905) that alone may raise the level to
-/// [`MOST_PRESSURE`], which thins the nearest band too; v0.7.1 held it at
-/// [`CARD_OVER_MOST`] so near textures (faces, clothes, text - most of an
-/// interior's screen) keep their detail. On a tight-budget card (under
-/// [`SHARE_UNDER`]) the cap is the default here: a small card is past its
-/// budget most of the time, so the uncapped floor thins the nearest band
-/// for the whole session (#2766). `LARP_NEAR_THIN_OVER_BUDGET=1` asks for
-/// the uncapped floor, `=0` caps it anywhere; pool refusals still raise the
-/// level to [`MOST_PRESSURE`] either way.
-/// (Adapted from skuza-oss/vodka #2807.)
-fn over_budget_floor(budget: u64) -> u32 {
-    static VALUE: std::sync::LazyLock<Option<String>> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_NEAR_THIN_OVER_BUDGET").ok());
-    let floor = over_budget_floor_for(VALUE.as_deref(), budget < SHARE_UNDER);
-    if floor != MOST_PRESSURE {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!(
-                level = floor,
-                "streaming pressure: a card past its budget alone thins no nearer than level {floor} \
-                 (tight card / LARP_NEAR_THIN_OVER_BUDGET); pool refusals still reach {MOST_PRESSURE}"
-            )
-        });
-    }
-    floor
+/// Policy for card-only streaming pressure past the hard DXGI budget
+/// (`LARP_NEAR_THIN_OVER_BUDGET`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverBudgetPolicy {
+    /// Always raise to [`MOST_PRESSURE`] once `used > budget` (large cards,
+    /// or explicit `LARP_NEAR_THIN_OVER_BUDGET=1`).
+    Uncapped,
+    /// Strictly cap card-only pressure at [`CARD_OVER_MOST`] (`2`), even on
+    /// severe overruns (explicit `LARP_NEAR_THIN_OVER_BUDGET=0`).
+    Capped,
+    /// Default on tight-budget cards (`< SHARE_UNDER`): hold [`CARD_OVER_MOST`]
+    /// (`2`) for mild overruns (`<= 512 MiB` past budget, preserving #2766
+    /// crisp near textures), step to `3` once `> 512 MiB` past budget, and
+    /// unlock [`MOST_PRESSURE`] (`4`) once `> 1024 MiB` past budget to relieve
+    /// severe physical-VRAM thrashing. Unwinds cleanly via [`Pressure::step`]
+    /// once VRAM returns under the thresholds.
+    Graduated,
 }
 
-/// [`over_budget_floor`] for the switch's value on a tight-budget card.
-fn over_budget_floor_for(value: Option<&str>, tight: bool) -> u32 {
+/// Over-budget excess thresholds for [`OverBudgetPolicy::Graduated`].
+const SEVERE_OVER_L3: u64 = 512 << 20;
+const SEVERE_OVER_L4: u64 = 1024 << 20;
+
+/// The over-budget pressure policy for the run (`LARP_NEAR_THIN_OVER_BUDGET`).
+/// Since v0.7.2 (#1905) crossing the hard budget may raise card-only pressure
+/// to [`MOST_PRESSURE`]; #2807 capped tight-budget cards (`< SHARE_UNDER`) at
+/// [`CARD_OVER_MOST`] so mild overruns keep the nearest band sharp (#2766).
+/// When unset on tight cards, [`OverBudgetPolicy::Graduated`] keeps level 2
+/// for mild overruns (`<= 512 MiB` past budget) while adding a graduated
+/// escape valve (level 3 at `> 512 MiB`, level 4 at `> 1024 MiB`) if VRAM
+/// overflows deeply into WDDM paging. `LARP_NEAR_THIN_OVER_BUDGET=1` requests
+/// [`OverBudgetPolicy::Uncapped`], `=0` strictly caps at level 2 anywhere;
+/// pool refusals still reach [`MOST_PRESSURE`] either way.
+fn over_budget_policy(budget: u64) -> OverBudgetPolicy {
+    static VALUE: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_NEAR_THIN_OVER_BUDGET").ok());
+    let policy = over_budget_policy_for(VALUE.as_deref(), budget < SHARE_UNDER);
+    if policy != OverBudgetPolicy::Uncapped {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| match policy {
+            OverBudgetPolicy::Capped => tracing::info!(
+                level = CARD_OVER_MOST,
+                "streaming pressure: a card past its budget alone thins no nearer than level {CARD_OVER_MOST} \
+                 (LARP_NEAR_THIN_OVER_BUDGET=0); pool refusals still reach {MOST_PRESSURE}"
+            ),
+            OverBudgetPolicy::Graduated => tracing::info!(
+                mild_level = CARD_OVER_MOST,
+                severe_l3_mb = SEVERE_OVER_L3 >> 20,
+                severe_l4_mb = SEVERE_OVER_L4 >> 20,
+                "streaming pressure: tight card holds level {CARD_OVER_MOST} for mild overruns and graduates \
+                 to 3/{MOST_PRESSURE} past +512/+1024 MiB over budget (LARP_NEAR_THIN_OVER_BUDGET overrides)"
+            ),
+            OverBudgetPolicy::Uncapped => {}
+        });
+    }
+    policy
+}
+
+fn over_budget_policy_for(value: Option<&str>, tight: bool) -> OverBudgetPolicy {
     match value.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => MOST_PRESSURE,
-        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => CARD_OVER_MOST,
-        _ if tight => CARD_OVER_MOST,
-        _ => MOST_PRESSURE,
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            OverBudgetPolicy::Uncapped
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            OverBudgetPolicy::Capped
+        }
+        _ if tight => OverBudgetPolicy::Graduated,
+        _ => OverBudgetPolicy::Uncapped,
+    }
+}
+
+/// Mild over-budget floor for the switch's value on a tight-budget card.
+#[cfg(test)]
+fn over_budget_floor_for(value: Option<&str>, tight: bool) -> u32 {
+    match over_budget_policy_for(value, tight) {
+        OverBudgetPolicy::Uncapped => MOST_PRESSURE,
+        OverBudgetPolicy::Capped | OverBudgetPolicy::Graduated => CARD_OVER_MOST,
     }
 }
 const RAISE_FRAMES: u32 = 8;
@@ -756,6 +831,11 @@ impl Drop for SlabReservation {
     }
 }
 
+fn account_slab_in(l: &mut Look, bytes: u64) -> u64 {
+    l.slabs_pending = l.slabs_pending.saturating_add(bytes);
+    bytes
+}
+
 fn reserve_slab_in(l: &mut Look, texheap_now: u64, bytes: u64) -> Option<u64> {
     if let Some(f) = l.figures {
         let grown = texheap_now.saturating_sub(l.heaps);
@@ -763,8 +843,7 @@ fn reserve_slab_in(l: &mut Look, texheap_now: u64, bytes: u64) -> Option<u64> {
             return None;
         }
     }
-    l.slabs_pending = l.slabs_pending.saturating_add(bytes);
-    Some(bytes)
+    Some(account_slab_in(l, bytes))
 }
 
 fn commit_slab_in(l: &mut Look, bytes: u64) {
@@ -776,16 +855,28 @@ fn rollback_slab_in(l: &mut Look, bytes: u64) {
     l.slabs_pending = l.slabs_pending.saturating_sub(bytes);
 }
 
-/// Reserves `bytes` of VRAM headroom for a new card-side slab heap, preventing
-/// multiple slabs within or across sample refreshes from bypassing `target()`.
-/// Call [`SlabReservation::commit`] once heap creation succeeds; dropping on
-/// failure automatically rolls back the reservation.
+/// Reserves `bytes` of VRAM headroom for a new card-side slab heap or
+/// standalone card buffer, preventing multiple allocations within or across
+/// sample refreshes from bypassing `target()`. Call [`SlabReservation::commit`]
+/// once creation succeeds; dropping on failure automatically rolls back.
 pub(crate) fn reserve_card_slab(bytes: u64) -> Option<SlabReservation> {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
     let texheap_now = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     let reserved = reserve_slab_in(&mut l, texheap_now, bytes)?;
     Some(SlabReservation { bytes: reserved })
+}
+
+/// Unconditionally accounts `bytes` in `Look::slabs_pending` for a required
+/// card-side allocation (such as an emergency fallback when L0 spill cannot be
+/// used), so concurrent allocations and sample refreshes immediately observe
+/// the VRAM growth. Call [`SlabReservation::commit`] on success; dropping rolls
+/// back on failure.
+pub(crate) fn account_card_slab(bytes: u64) -> SlabReservation {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    let reserved = account_slab_in(&mut l, bytes);
+    SlabReservation { bytes: reserved }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -1276,6 +1367,45 @@ mod tests {
     }
 
     #[test]
+    fn tight_card_severe_overflow_graduates_pressure_and_honors_explicit_overrides() {
+        const MIB: u64 = 1 << 20;
+        let budget = 5226 * MIB;
+        let fig = |used: u64| Figures { budget, system: budget, used };
+
+        // Tight card with no env override uses Graduated policy.
+        assert_eq!(over_budget_policy_for(None, true), OverBudgetPolicy::Graduated);
+        assert_eq!(over_budget_policy_for(None, false), OverBudgetPolicy::Uncapped);
+        assert_eq!(over_budget_policy_for(Some("0"), true), OverBudgetPolicy::Capped);
+        assert_eq!(over_budget_policy_for(Some("1"), true), OverBudgetPolicy::Uncapped);
+
+        // Mild overrun (<= +512 MiB) keeps level 2 (#2766 crisp near band).
+        assert_eq!(fig(budget + 1).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
+        assert_eq!(fig(budget + SEVERE_OVER_L3).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
+        // Moderate overrun (> +512 MiB, <= +1024 MiB) steps to level 3.
+        assert_eq!(fig(budget + SEVERE_OVER_L3 + 1).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
+        assert_eq!(fig(budget + SEVERE_OVER_L4).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
+        // Severe physical-VRAM overrun (> +1024 MiB, e.g. 6744 MiB on 6 GB card) unlocks level 4.
+        assert_eq!(fig(budget + SEVERE_OVER_L4 + 1).pressure_floor_with(OverBudgetPolicy::Graduated), MOST_PRESSURE);
+        assert_eq!(fig(6744 * MIB).pressure_floor_with(OverBudgetPolicy::Graduated), MOST_PRESSURE);
+
+        // Explicit `=0` strictly caps at level 2 even on severe overflow; `=1` jumps to 4 immediately.
+        assert_eq!(fig(budget + 2048 * MIB).pressure_floor_with(OverBudgetPolicy::Capped), CARD_OVER_MOST);
+        assert_eq!(fig(budget + 1).pressure_floor_with(OverBudgetPolicy::Uncapped), MOST_PRESSURE);
+
+        // Emergency level 4 unwinds back to level 2 even with a full pool once overflow recedes.
+        let mut p = Pressure::default();
+        let severe = Sample { card_floor: fig(6744 * MIB).pressure_floor_with(OverBudgetPolicy::Graduated), ..CALM };
+        assert_eq!(run(&mut p, severe, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        let mild_full = Sample {
+            pool_milli: 990,
+            card_floor: fig(budget + 256 * MIB).pressure_floor_with(OverBudgetPolicy::Graduated),
+            ..CALM
+        };
+        assert_eq!(run(&mut p, mild_full, LOWER_FRAMES * 8), [3, 2]);
+        assert_eq!(p.level, CARD_OVER_MOST);
+    }
+
+    #[test]
     fn card_only_near_band_thinning_unwinds_with_a_full_pool() {
         // #2503: a scope zoom pushes the card past its budget; afterwards the
         // title's pool stays full but takes what it asks for.
@@ -1388,5 +1518,24 @@ mod tests {
         commit_slab_in(&mut l, b3);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, SLAB));
         assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+
+        // 8. Unconditional accounting for emergency card fallbacks still tracks
+        //    pending/committed VRAM across sample refreshes and rolls back on failure.
+        l.reset_sample(Some(initial), 100 << 20);
+        let b4 = account_slab_in(&mut l, 8 << 20);
+        assert_eq!((b4, l.slabs_pending, l.slabs_committed), (8 << 20, 8 << 20, 0));
+        // Only 12 MiB left under target now, so a 16 MiB budgeted reservation is refused.
+        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        l.reset_sample(Some(initial), 100 << 20);
+        assert_eq!((l.slabs_pending, l.slabs_committed), (8 << 20, 0));
+        commit_slab_in(&mut l, b4);
+        assert_eq!((l.slabs_pending, l.slabs_committed), (0, 8 << 20));
+        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        // Rollback case for a failed emergency allocation.
+        l.reset_sample(Some(initial), 100 << 20);
+        let b5 = account_slab_in(&mut l, 8 << 20);
+        rollback_slab_in(&mut l, b5);
+        assert_eq!((l.slabs_pending, l.slabs_committed), (0, 0));
+        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_some());
     }
 }

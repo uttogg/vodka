@@ -1030,6 +1030,19 @@ pub(crate) struct View {
     pub(crate) aspect: f32,
 }
 
+/// Verifies that finite camera `(near, far, fov)` match the raw upscaler
+/// dispatch `planes` and `fov`. Rejects non-finite raw values BEFORE calling
+/// `f32::min`/`f32::max` (which silently discard `NaN`) or relative tolerance
+/// checks (where `INF <= INF` evaluates `true`).
+fn projection_matches(near: f64, far: f64, fov: f64, planes: [f32; 2], dispatch_fov: f32) -> bool {
+    if !(planes[0].is_finite() && planes[1].is_finite() && dispatch_fov.is_finite()) {
+        return false;
+    }
+    let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
@@ -1048,18 +1061,23 @@ impl View {
         if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
             return None;
         }
+        if !(camera.near.is_finite()
+            && camera.far.is_finite()
+            && camera.fov_degrees.is_finite()
+            && camera.aspect.is_finite())
+        {
+            return None;
+        }
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
         let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        if !(near > 0.0 && far > near && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !projection_matches(near, far, fov, inputs.planes, inputs.fov) {
             return None;
         }
         let to_world = [
@@ -1920,6 +1938,14 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// Exposes `hudless` for Streamline tagging only when this frame actually
+/// populated it: an unstretched frame always copies into `kept`, while a
+/// stretched frame reuses `sl_stretched`'s render target across frames and
+/// must not tag stale prior-frame pixels if `planes::record` returned `false`.
+fn current_hudless<T>(hudless: Option<T>, stretch: bool, drawn: bool) -> Option<T> {
+    hudless.filter(|_| !stretch || drawn)
+}
+
 // A field describes this frame's warp only. An unsuccessful warp can still
 // have recorded GPU work, but its output must never reach either picture.
 fn use_warped_picture(path: Option<crate::framewarp::WarpPath>, warped: bool, recorded: bool) -> bool {
@@ -2080,6 +2106,7 @@ fn streamline_frame(
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
     let mut field_failed = false;
+    let mut recorded_hudless = false;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
@@ -2090,10 +2117,11 @@ fn streamline_frame(
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    recorded_hudless = crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
+                    recorded_hudless = true;
                     let target = path.and_then(|path| {
                         let fw_in = crate::framewarp::WarpFrameInputs {
                             depth: inputs.copies.depth.clone(),
@@ -2161,7 +2189,7 @@ fn streamline_frame(
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
+            current_hudless(hudless.as_ref(), stretch, recorded_hudless).map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
@@ -2173,7 +2201,7 @@ fn streamline_frame(
             }),
         );
     });
-    let has_hudless = hudless.is_some();
+    let has_hudless = current_hudless(hudless.as_ref(), stretch, recorded_hudless).is_some();
     p.retire(Box::new((hudless, inputs.copies.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
@@ -2694,5 +2722,36 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn a_reused_hudless_target_needs_a_draw_on_each_stretched_frame() {
+        assert_eq!(super::current_hudless(Some("target"), true, false), None);
+        assert_eq!(super::current_hudless(Some("target"), true, true), Some("target"));
+        assert_eq!(super::current_hudless(Some("target"), false, false), Some("target"));
+        assert_eq!(super::current_hudless(Some("target"), false, true), Some("target"));
+        assert_eq!(super::current_hudless(None::<&str>, true, true), None);
+    }
+
+    #[test]
+    fn frame_generation_checks_raw_dispatch_planes_and_fov_before_matching() {
+        let near = 0.1_f64;
+        let far = 1000.0_f64;
+        let fov = 60.0_f64.to_radians();
+        assert!(super::projection_matches(near, far, fov, [0.1, 1000.0], fov as f32));
+        assert!(super::projection_matches(near, far, fov, [1000.0, 0.1], fov as f32));
+        for bad_planes in [
+            [0.1, f32::INFINITY],
+            [f32::INFINITY, 1000.0],
+            [f32::NEG_INFINITY, 1000.0],
+            [0.1, f32::NAN],
+            [f32::NAN, 1000.0],
+            [0.1, 500.0],
+        ] {
+            assert!(!super::projection_matches(near, far, fov, bad_planes, fov as f32), "{bad_planes:?}");
+        }
+        for bad_fov in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.5] {
+            assert!(!super::projection_matches(near, far, fov, [0.1, 1000.0], bad_fov), "{bad_fov:?}");
+        }
     }
 }

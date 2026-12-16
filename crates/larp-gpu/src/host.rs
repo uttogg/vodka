@@ -17049,6 +17049,59 @@ impl Host {
         }
     }
 
+    /// A buffer in system memory (`L0`) that shaders read and write, left
+    /// unmapped on the CPU (filled via the copy queue, e.g. over-target
+    /// read-only `Shadow::uploaded_copy` spill on tight-VRAM cards). Counted
+    /// in `pool` (`crate::hostmem`) as `Place::Pc`; committed, so zeroed.
+    #[track_caller]
+    pub(crate) fn shared_uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        crate::made::at("shared buffer", size);
+        MADE[2].fetch_add(1, Ordering::Relaxed);
+        MADE[3].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a system-memory buffer in COMMON state.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                note_buffer("shared", b, size);
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no unmapped shared buffer");
+                None
+            }
+        }
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).

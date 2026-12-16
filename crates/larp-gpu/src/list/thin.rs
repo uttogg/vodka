@@ -467,17 +467,71 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
     }
 }
 
+/// Maximum entries scanned from the front of [`READY`] when looking for a
+/// large background recording to start early before `submitted()` arrives.
+const EARLY_LARGE_SCAN: usize = 8;
+/// Minimum untranslated word backlog before a background recording may jump
+/// ahead of smaller front entries (at least one full handed-over chunk).
+const EARLY_LARGE_MIN_WORDS: u64 = CHUNK as u64;
+
 /// Ready queue plus sleeping-worker count under one mutex so `hand_over()` and
 /// `promote_pending()` skip `WakeConditionVariable` when every worker is busy
 /// without any lost-wakeup window.
 struct ReadyQueue {
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
+    /// Alternation guard: set after an out-of-order early-large pick so the
+    /// next non-required pick serves the front entry in FIFO order, preventing
+    /// starvation of small/older recordings.
+    serve_front: bool,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0 }
+        Self { queue: VecDeque::new(), idle: 0, serve_front: false }
+    }
+
+    fn pick(&mut self, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
+        if submitting && let Some(required) = take_required(&mut self.queue, by_size) {
+            return Some(required);
+        }
+        if !by_size || self.serve_front || self.queue.len() <= 1 {
+            self.serve_front = false;
+            return self.queue.pop_front();
+        }
+        let scan = self.queue.len().min(EARLY_LARGE_SCAN);
+        // Never reorder past a waited-on or required recording in the scan window.
+        if self.queue.iter().take(scan).any(|r| {
+            r.waiters.load(Acquire) != 0 || r.required.load(Acquire)
+        }) {
+            return self.queue.pop_front();
+        }
+        let front_work = if self.queue[0].abandoned.load(Acquire) {
+            0
+        } else {
+            self.queue[0].remaining_work()
+        };
+        let mut best: Option<(usize, u64)> = None;
+        for (i, r) in self.queue.iter().enumerate().take(scan).skip(1) {
+            if r.abandoned.load(Acquire) {
+                continue;
+            }
+            let work = r.remaining_work();
+            // Strict `>` preserves FIFO order among equal-sized candidates.
+            if work >= EARLY_LARGE_MIN_WORDS
+                && work > front_work
+                && best.is_none_or(|(_, best_work)| work > best_work)
+            {
+                best = Some((i, work));
+            }
+        }
+        if let Some((index, _)) = best {
+            self.serve_front = true;
+            let picked = self.queue.remove(index)?;
+            picked.early_picks.fetch_add(1, Relaxed);
+            return Some(picked);
+        }
+        self.queue.pop_front()
     }
 }
 
@@ -540,13 +594,6 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
     }
     let (index, _) = best?;
     ready.remove(index)
-}
-
-fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
-    if submitting && let Some(required) = take_required(ready, by_size) {
-        return Some(required);
-    }
-    ready.pop_front()
 }
 
 // Called with the current recording's inner lock, before taking its next
@@ -890,6 +937,9 @@ pub(crate) struct Recording {
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
+    /// Number of times [`ReadyQueue::pick`] started this recording ahead of
+    /// smaller front entries (`LARP_THIN_TRACE_MS` diagnostic).
+    early_picks: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
@@ -994,6 +1044,7 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
+            early_picks: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -1201,6 +1252,7 @@ impl Recording {
                     if let Some(t) = inner.trace_mut() {
                         tracing = true;
                         t.resume(std::time::Instant::now());
+                        t.early_picks = self.early_picks.load(Relaxed) as usize;
                     }
                     let existing_back = inner.back;
                     if existing_back != 0 {
@@ -1240,23 +1292,54 @@ impl Recording {
     }
 }
 
+/// Releases borrow pins, undetached host resources/parts/uploads, and draw
+/// state from a dying recording's back list before it rests in [`BACKS`]
+/// (or drops), returning its [`BACKS`] pool index (`0` direct, `1` compute)
+/// when it owns a host command list.
+fn retire_recorded(list: &mut Recorded) -> Option<usize> {
+    let pool = list.host.as_ref().map(|host| usize::from(host.compute));
+    if let Some(host) = list.host.as_ref()
+        && !list.taken
+    {
+        host.release();
+    }
+    list.uploads.clear();
+    list.earlier.clear();
+    list.gate.clear();
+    list.pins.clear();
+    list.borrowed = false;
+    list.taken = false;
+    list.worked = false;
+    list.syncs = 0;
+    list.state.clear();
+    pool
+}
+
+fn retire_back(back: usize, closed: bool) {
+    if !closed {
+        // Left in the middle.
+        super::close(back as This);
+    }
+    crate::dlssfg::discard_recording(back as This);
+    let pool = {
+        // SAFETY: `back` is a back `List` owned exclusively by this dying `Recording`.
+        retire_recorded(unsafe { super::recording(back as This) })
+    };
+    let keep = pool.is_some_and(|pool| {
+        let mut backs = held(&BACKS[pool]);
+        (backs.len() < BACKS_MOST).then(|| backs.push(back)).is_some()
+    });
+    if !keep {
+        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
-            if !inner.closed {
-                // Left in the middle.
-                super::close(inner.back as This);
-            }
-            let pool = usize::from(compute_for(self.kind));
-            let keep = {
-                let mut backs = held(&BACKS[pool]);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            retire_back(inner.back, inner.closed);
         }
         // A partial recording can still refer to its words while close flushes it.
         give_back(inner.take_all());
@@ -1268,19 +1351,12 @@ impl Drop for Recording {
 }
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// [`retire_back`] pools only lists that own a host list, keyed by
+/// `host.compute`, so every entry in `BACKS[usize::from(compute)]` matches
+/// `kind`'s queue type ([`compute_for`]).
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
-    let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let list = unsafe { super::recording(back as This) };
-            list.host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
-    };
+    let kept = held(&BACKS[usize::from(compute)]).pop();
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -1434,7 +1510,7 @@ fn start() {
                         ready = held(&READY);
                     }
                     loop {
-                        if let Some(r) = take_ready(&mut ready.queue, SUBMITTING.load(Acquire) != 0, by_size) {
+                        if let Some(r) = ready.pick(SUBMITTING.load(Acquire) != 0, by_size) {
                             break r;
                         }
                         ready.idle += 1;
@@ -2840,6 +2916,7 @@ mod scheduler_tests {
             let queue = Mutex::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
+                serve_front: false,
             });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size);
             let first = first.unwrap();
@@ -2869,6 +2946,7 @@ mod scheduler_tests {
         let queue = Mutex::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
+            serve_front: false,
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
@@ -2942,15 +3020,130 @@ mod scheduler_tests {
     #[test]
     fn early_priority_is_stable_and_normal_work_stays_fifo() {
         let [a, b, c, d] = [job(false), job(true), job(false), job(true)];
-        let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
-        let mut fifo = queue.clone();
+        let mut queue = ReadyQueue {
+            queue: VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
+        let mut fifo = ReadyQueue {
+            queue: VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
         for expected in [&b, &d, &a, &c] {
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, true, false).unwrap(), expected));
+            assert!(Arc::ptr_eq(&queue.pick(true, false).unwrap(), expected));
         }
-        assert!(queue.is_empty());
+        assert!(queue.queue.is_empty());
         for expected in [&a, &b, &c, &d] {
-            assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, true).unwrap(), expected));
+            assert!(Arc::ptr_eq(&fifo.pick(false, true).unwrap(), expected));
         }
+    }
+
+    #[test]
+    fn early_large_pick_is_bounded_stable_and_alternates_with_fifo() {
+        let sized = |words: u64| {
+            let r = job(false);
+            r.handed_words.store(words, Release);
+            r
+        };
+        let s0 = sized(64);
+        let s1 = sized(120);
+        let big_a = sized(EARLY_LARGE_MIN_WORDS * 2);
+        let s3 = sized(90);
+        let big_b = sized(EARLY_LARGE_MIN_WORDS * 2); // tie with big_a: big_a must win
+        let s5 = sized(100);
+        let s6 = sized(100);
+        let s7 = sized(100);
+        let huge_past_window = sized(EARLY_LARGE_MIN_WORDS * 10); // index 8: outside EARLY_LARGE_SCAN
+
+        let mut ready = ReadyQueue {
+            queue: VecDeque::from([
+                s0.clone(),
+                s1.clone(),
+                big_a.clone(),
+                s3.clone(),
+                big_b.clone(),
+                s5.clone(),
+                s6.clone(),
+                s7.clone(),
+                huge_past_window.clone(),
+            ]),
+            idle: 0,
+            serve_front: false,
+        };
+        // 1. Scans 0..8 only: picks big_a (FIFO tie-break over big_b; ignores index 8).
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &big_a));
+        assert_eq!(big_a.early_picks.load(Relaxed), 1);
+        assert!(ready.serve_front);
+        // 2. Alternation guard forces FIFO front (s0) next so small lists never starve.
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &s0));
+        assert_eq!(s0.early_picks.load(Relaxed), 0);
+        assert!(!ready.serve_front);
+        // 3. Now huge_past_window has shifted into index 6 (< EARLY_LARGE_SCAN) and wins.
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &huge_past_window));
+        assert_eq!(huge_past_window.early_picks.load(Relaxed), 1);
+        // 4. Alternation forces s1 next, then big_b wins, then remaining small lists stay FIFO.
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &s1));
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &big_b));
+        for expected in [&s3, &s5, &s6, &s7] {
+            assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), expected));
+            assert_eq!(expected.early_picks.load(Relaxed), 0);
+        }
+        assert!(ready.queue.is_empty());
+    }
+
+    #[test]
+    fn early_large_respects_submission_waiters_and_opt_out() {
+        let sized = |required: bool, words: u64| {
+            let r = job(required);
+            r.handed_words.store(words, Release);
+            r
+        };
+        // 1. Opt-out (`by_size == false`, i.e. LARP_THIN_LARGEST_FIRST=0) stays strictly FIFO.
+        let small = sized(false, 32);
+        let big = sized(false, EARLY_LARGE_MIN_WORDS * 4);
+        let mut ready = ReadyQueue {
+            queue: VecDeque::from([small.clone(), big.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
+        assert!(Arc::ptr_eq(&ready.pick(false, false).unwrap(), &small));
+        assert!(Arc::ptr_eq(&ready.pick(false, false).unwrap(), &big));
+        assert_eq!(big.early_picks.load(Relaxed), 0);
+
+        // 2. Submitting always prefers `required` even when a non-required job is much larger.
+        let req_small = sized(true, 16);
+        let bg_huge = sized(false, EARLY_LARGE_MIN_WORDS * 8);
+        let mut ready = ReadyQueue {
+            queue: VecDeque::from([bg_huge.clone(), req_small.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
+        assert!(Arc::ptr_eq(&ready.pick(true, true).unwrap(), &req_small));
+        assert!(Arc::ptr_eq(&ready.pick(true, true).unwrap(), &bg_huge));
+
+        // 3. Active waiter in the scan window disables out-of-order jumping.
+        let waited = sized(false, 16);
+        waited.waiters.store(1, Release);
+        let mut ready = ReadyQueue {
+            queue: VecDeque::from([waited.clone(), big.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &waited));
+        assert_eq!(big.early_picks.load(Relaxed), 0);
+
+        // 4. Abandoned large recording is skipped in favor of a live large recording.
+        let dead = sized(false, EARLY_LARGE_MIN_WORDS * 10);
+        dead.abandoned.store(true, Release);
+        let live_big = sized(false, EARLY_LARGE_MIN_WORDS * 2);
+        let mut ready = ReadyQueue {
+            queue: VecDeque::from([small.clone(), dead.clone(), live_big.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
+        assert!(Arc::ptr_eq(&ready.pick(false, true).unwrap(), &live_big));
+        assert_eq!(live_big.early_picks.load(Relaxed), 1);
     }
 
     #[test]
@@ -2961,11 +3154,15 @@ mod scheduler_tests {
         tie_a.handed_words.store(500, Release);
         huge.handed_words.store(2000, Release);
         tie_b.handed_words.store(500, Release);
-        let mut queue = VecDeque::from([bg.clone(), small.clone(), tie_a.clone(), huge.clone(), tie_b.clone()]);
+        let mut ready = ReadyQueue {
+            queue: VecDeque::from([bg.clone(), small.clone(), tie_a.clone(), huge.clone(), tie_b.clone()]),
+            idle: 0,
+            serve_front: false,
+        };
         for expected in [&huge, &tie_a, &tie_b, &small, &bg] {
-            assert!(Arc::ptr_eq(&take_ready(&mut queue, true, true).unwrap(), expected));
+            assert!(Arc::ptr_eq(&ready.pick(true, true).unwrap(), expected));
         }
-        assert!(queue.is_empty());
+        assert!(ready.queue.is_empty());
     }
 
     #[test]
@@ -3646,6 +3843,69 @@ mod upload_tests {
         // so idle back-lists cannot hoard Bind/upload VRAM.
         assert!(super::BACKS_MOST <= 48);
         assert!(super::BACKS_MOST * 2 <= 96);
+    }
+
+    #[test]
+    fn idle_back_drops_borrow_pins_without_retiring_queued_work() {
+        let finished = Arc::new(HostLease { host: None, ran: false.into() });
+        let finished_weak = Arc::downgrade(&finished);
+        let queued = Arc::new(HostLease { host: None, ran: false.into() });
+        let mut back = closed_list();
+        {
+            let recorded = back.recorded.get_mut().unwrap();
+            recorded.taken = true;
+            recorded.borrowed = true;
+            recorded.pins.push(finished);
+            recorded.pins.push(queued.clone());
+        }
+        let pool = super::retire_recorded(back.recorded.get_mut().unwrap());
+        assert_eq!(pool, None, "hostless fixture must not enter BACKS");
+        let recorded = back.recorded.get_mut().unwrap();
+        assert!(recorded.pins.is_empty());
+        assert!(!recorded.borrowed);
+        assert!(!recorded.taken);
+        assert_eq!(finished_weak.strong_count(), 0, "completed borrow pin must drop immediately");
+        assert_eq!(Arc::strong_count(&queued), 1, "still-queued Detached lease must stay alive");
+    }
+
+    #[test]
+    fn idle_back_discards_undetached_parts_and_uploads() {
+        let part_lease = Arc::new(HostLease { host: None, ran: false.into() });
+        let part_weak = Arc::downgrade(&part_lease);
+        let mut back = closed_list();
+        {
+            let recorded = back.recorded.get_mut().unwrap();
+            recorded.uploads.push(vec![0xAB; 256]);
+            recorded.earlier.push(Part { waits: Vec::new(), host: part_lease });
+            recorded.worked = true;
+            recorded.syncs = 3;
+            recorded.state.set_quad_mask(0xDEAD);
+        }
+        assert_eq!(super::retire_recorded(back.recorded.get_mut().unwrap()), None);
+        {
+            let recorded = back.recorded.get_mut().unwrap();
+            assert!(recorded.uploads.is_empty());
+            assert!(recorded.earlier.is_empty());
+            assert!(recorded.gate.is_empty());
+            assert!(!recorded.worked);
+            assert_eq!(recorded.syncs, 0);
+        }
+        assert_eq!(part_weak.strong_count(), 0, "undetached cut part must drop when back is retired");
+
+        // Also exercise the full Recording::drop -> retire_back path on a hostless back.
+        let part_lease2 = Arc::new(HostLease { host: None, ran: false.into() });
+        let part_weak2 = Arc::downgrade(&part_lease2);
+        back.recorded.get_mut().unwrap().earlier.push(Part { waits: Vec::new(), host: part_lease2 });
+        let addr = Box::into_raw(back) as usize;
+        let rec = Arc::new(super::Recording::new(0));
+        {
+            let mut inner = super::held(&rec.inner);
+            inner.back = addr;
+            inner.closed = true;
+        }
+        rec.back_ptr.store(addr, std::sync::atomic::Ordering::Release);
+        drop(rec);
+        assert_eq!(part_weak2.strong_count(), 0, "Recording::drop must retire and free hostless back");
     }
 
     #[test]

@@ -279,9 +279,9 @@ const CARD_MOST: u64 = 1024 << 20;
 /// ~7.0–7.2 GiB on 8 GB cards).
 const SMALL_BUDGET_UNDER: u64 = 6656 << 20;
 /// Tighter default copy cap on `< 6.5 GiB` budgets (RTX 3060 6 GB, etc.):
-/// prevents `Copies` from grabbing 850–1,090 MiB before streamed textures load;
-/// excess copies stay in 32 GB DDR5 system RAM over PCIe 4.0.
-const CARD_MOST_SMALL: u64 = 384 << 20;
+/// prevents `Copies` from grabbing hundreds of MiB during early loads before
+/// `Textures` and `RayTracing` arrive; excess copies stay in system RAM.
+const CARD_MOST_SMALL: u64 = 192 << 20;
 
 fn card_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     if let Some(raw) = override_mb
@@ -416,8 +416,8 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 /// Tighter default mapped-window VRAM cap on `< 6.5 GiB` budgets: keeps loose
-/// windows from consuming gigabytes of a 6 GB card's BAR1/VRAM budget.
-const WINDOW_MAPPED_MOST_SMALL: u64 = 256 << 20;
+/// windows from consuming excessive BAR1/VRAM headroom on 6 GB cards.
+const WINDOW_MAPPED_MOST_SMALL: u64 = 128 << 20;
 
 fn window_mapped_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     if let Some(raw) = override_mb
@@ -1995,8 +1995,8 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 }
 
 /// Copies of buffer objects of `crate::bufobj` ([`Shadow::uploaded_copy`]): how
-/// many, and their buffers' bytes in the card's memory. Not among
-/// [`OWNED_LIVE`].
+/// many, and their buffers' logical bytes (VRAM or over-target `L0` spill;
+/// `hostmem` accounts actual placement by heap). Not among [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
@@ -2795,27 +2795,109 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
+    /// Whether a newly created read-only `bufobj` upload copy should spill to
+    /// system RAM (`L0`) rather than consuming scarce local VRAM: only on tight
+    /// (`< 10 GiB` budget) cards once past `cardmem::target()`, and only while
+    /// host physical RAM is confirmed healthy (`shadow_ram_ok()` and `>= 2 GiB`
+    /// available; an unknown RAM query conservatively declines L0 spill).
+    fn uploaded_prefers_shared(
+        tight_card: bool,
+        card_room: bool,
+        ram_ok: bool,
+        avail_phys: Option<u64>,
+    ) -> bool {
+        const LOW_RAM_BYTES: u64 = 2 << 30;
+        tight_card
+            && !card_room
+            && ram_ok
+            && avail_phys.is_some_and(|avail| avail >= LOW_RAM_BYTES)
+    }
+
     /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, optionally CPU-mapped; counted
-    /// apart from the copies of memory the GPU owns.
+    /// [`Shadow::owned_copy`]'s, a buffer of the object's size on 64 KiB, made
+    /// zeroed, optionally CPU-mapped; counted apart from the copies of memory
+    /// the GPU owns. On tight-VRAM cards once past `cardmem::target()` with
+    /// confirmed healthy host RAM, read-only uploaded copies spill to system
+    /// RAM (`L0`, accounted by `hostmem` as `Place::Pc`) to avoid pushing local
+    /// VRAM into WDDM paging.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
+        let host = host()?;
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
         } else {
             None
         };
+        let try_shared = || {
+            crate::ownedslab::shadow_buffer(size, true)
+                .map(|(buffer, placed)| (buffer, Some(placed)))
+                .or_else(|| host.shared_uav_buffer(crate::hostmem::Pool::Copies, size).map(|buffer| (buffer, None)))
+        };
+        let healthy_ram_for_spill = || {
+            Self::uploaded_prefers_shared(
+                true,
+                false,
+                crate::host::shadow_ram_ok(),
+                crate::host::available_physical_ram(),
+            )
+        };
+        // Single entry point for standalone VRAM allocations: budgeted calls
+        // require `reserve_card_slab(size)` under `target()`, while unavoidable
+        // emergency fallbacks still account their bytes in `LOOK` via
+        // `account_card_slab(size)` so concurrent uploads see the VRAM growth.
+        enum CardAllocErr {
+            OverTarget,
+            DriverFailed,
+        }
+        let alloc_card_uav = |require_budget: bool| -> Result<ID3D12Resource, CardAllocErr> {
+            let reservation = if require_budget {
+                crate::cardmem::reserve_card_slab(size).ok_or(CardAllocErr::OverTarget)?
+            } else {
+                crate::cardmem::account_card_slab(size)
+            };
+            let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Copies, size) else {
+                return Err(CardAllocErr::DriverFailed);
+            };
+            reservation.commit();
+            Ok(buffer)
+        };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+            None => {
+                let tight = crate::cardmem::tight_budget();
+                let spill_now = tight && !crate::cardmem::may_grow(size) && healthy_ram_for_spill();
+                if spill_now {
+                    match try_shared() {
+                        Some((buffer, placed)) => (buffer, None, placed),
+                        None => (alloc_card_uav(false).ok()?, None, None),
+                    }
+                } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+                    (buffer, None, Some(placed))
+                } else if tight {
+                    match alloc_card_uav(true) {
+                        Ok(buffer) => (buffer, None, None),
+                        Err(CardAllocErr::DriverFailed) => {
+                            let (buffer, placed) = if healthy_ram_for_spill() { try_shared()? } else { return None };
+                            (buffer, None, placed)
+                        }
+                        Err(CardAllocErr::OverTarget) => {
+                            if healthy_ram_for_spill()
+                                && let Some((buffer, placed)) = try_shared()
+                            {
+                                (buffer, None, placed)
+                            } else {
+                                (alloc_card_uav(false).ok()?, None, None)
+                            }
+                        }
+                    }
+                } else {
+                    (alloc_card_uav(false).ok()?, None, None)
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -7959,7 +8041,25 @@ mod wide_chunk_tests {
         // Explicit overrides take precedence.
         assert_eq!(card_most_for(Some("512"), Some(5226 * MIB)), 512 * MIB);
         assert_eq!(card_most_for(Some("0"), Some(16 << 30)), 0);
-        assert_eq!(window_mapped_most_for(Some("128"), Some(5226 * MIB)), 128 * MIB);
+        assert_eq!(window_mapped_most_for(Some("256"), Some(5226 * MIB)), 256 * MIB);
         assert_eq!(window_mapped_most_for(Some("bad"), Some(5226 * MIB)), WINDOW_MAPPED_MOST_SMALL);
+    }
+
+    #[test]
+    fn uploaded_copy_spills_to_shared_ram_only_on_tight_over_target_cards_with_healthy_ram() {
+        use super::Shadow;
+        const GIB: u64 = 1 << 30;
+        // Tight card over target with confirmed healthy host RAM spills to L0.
+        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some(16 * GIB)));
+        assert!(Shadow::uploaded_prefers_shared(true, false, true, Some(2 * GIB)));
+        // Unknown host RAM availability conservatively declines L0 spill.
+        assert!(!Shadow::uploaded_prefers_shared(true, false, true, None));
+        // Tight card still under target keeps read-only uploads in local VRAM.
+        assert!(!Shadow::uploaded_prefers_shared(true, true, true, Some(16 * GIB)));
+        // Non-tight (>= 10 GiB budget) cards keep read-only uploads in local VRAM.
+        assert!(!Shadow::uploaded_prefers_shared(false, false, true, Some(16 * GIB)));
+        // Tight host RAM (< 2 GiB available or LARP_HOST_RAM_FLOOR_MB tripped) refuses spill.
+        assert!(!Shadow::uploaded_prefers_shared(true, false, false, Some(16 * GIB)));
+        assert!(!Shadow::uploaded_prefers_shared(true, false, true, Some(2 * GIB - 1)));
     }
 }
