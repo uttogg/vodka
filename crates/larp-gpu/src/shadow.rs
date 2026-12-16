@@ -154,6 +154,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Whether an [`Self::uploaded`] copy resides in card VRAM (counted in
+    /// [`UPLOADED_CARD_BYTES`]) rather than spilled to system RAM (`L0`).
+    uploaded_on_card: bool,
     /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
     /// maps, written in place at first use and closes ([`objdirect`]); `None` otherwise.
     /// Never read back over PCIe: every snapshot, compare and merge path
@@ -280,11 +283,14 @@ const CARD_MOST: u64 = 1024 << 20;
 /// `Textures` and `RayTracing` arrive; excess copies stay in system RAM.
 const CARD_MOST_SMALL: u64 = 192 << 20;
 
+fn parse_mb_override(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1 << 20))
+}
+
 fn card_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
-    if let Some(raw) = override_mb
-        && let Ok(mb) = raw.trim().parse::<u64>()
-    {
-        return mb.saturating_mul(1 << 20);
+    if let Some(bytes) = parse_mb_override(override_mb) {
+        return bytes;
     }
     if budget.is_some_and(crate::cardmem::is_small_budget) {
         CARD_MOST_SMALL
@@ -299,12 +305,13 @@ fn card_most() -> u64 {
         return most;
     }
     let override_mb = std::env::var("LARP_SHADOW_CARD_MB").ok();
-    let figures = crate::cardmem::figures();
-    if override_mb.is_none() && figures.is_none() {
+    let parsed = parse_mb_override(override_mb.as_deref());
+    let budget = crate::cardmem::figures().map(|f| f.budget).filter(|&b| b != 0);
+    if parsed.is_none() && budget.is_none() {
         return CARD_MOST;
     }
     *MOST.get_or_init(|| {
-        let cap = card_most_for(override_mb.as_deref(), figures.map(|f| f.budget));
+        let cap = card_most_for(override_mb.as_deref(), budget);
         if cap != CARD_MOST {
             tracing::info!(
                 cap_mb = cap >> 20,
@@ -314,6 +321,93 @@ fn card_most() -> u64 {
         }
         cap
     })
+}
+
+/// Tighter default VRAM cap for read-only [`Shadow::uploaded_copy`] buffers on
+/// `< 6.5 GiB` budgets (RTX 3060 6 GB, etc.): keeps early/hot small buffers in
+/// local VRAM while spilling bulk world-load read-only `bufobj` copies to
+/// system RAM (`L0`) BEFORE `Textures` and `RayTracing` fill the 6 GB budget.
+const UPLOADED_CARD_MOST_SMALL: u64 = 64 << 20;
+
+fn uploaded_card_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
+    if let Some(bytes) = parse_mb_override(override_mb) {
+        return bytes;
+    }
+    if budget.is_some_and(crate::cardmem::is_small_budget) {
+        UPLOADED_CARD_MOST_SMALL
+    } else {
+        u64::MAX
+    }
+}
+
+fn uploaded_card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&most) = MOST.get() {
+        return most;
+    }
+    let override_mb = std::env::var("LARP_UPLOADED_CARD_MB").ok();
+    let parsed = parse_mb_override(override_mb.as_deref());
+    let budget = crate::cardmem::figures().map(|f| f.budget).filter(|&b| b != 0);
+    if parsed.is_none() && budget.is_none() {
+        return u64::MAX;
+    }
+    *MOST.get_or_init(|| {
+        let cap = uploaded_card_most_for(override_mb.as_deref(), budget);
+        if cap != u64::MAX {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                "shadow uploaded: card VRAM cap active (LARP_UPLOADED_CARD_MB overrides)"
+            );
+        }
+        cap
+    })
+}
+
+/// RAII charge against [`UPLOADED_CARD_BYTES`] while constructing a
+/// card-resident [`Shadow::uploaded_copy`]. Rolls back automatically if
+/// allocation fails or falls back to `L0`; [`Self::commit`] transfers ownership
+/// of the charge to [`Shadow::drop`] via `Shadow::uploaded_on_card`.
+struct UploadedCardCharge<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+    active: bool,
+}
+
+impl<'a> UploadedCardCharge<'a> {
+    fn try_reserve_in(counter: &'a AtomicU64, bytes: u64, cap: u64) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let next = used.checked_add(bytes)?;
+                (next <= cap).then_some(next)
+            })
+            .ok()?;
+        Some(Self { counter, bytes, active: true })
+    }
+
+    fn account_in(counter: &'a AtomicU64, bytes: u64) -> Self {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        Self { counter, bytes, active: true }
+    }
+
+    fn try_reserve(bytes: u64, cap: u64) -> Option<UploadedCardCharge<'static>> {
+        UploadedCardCharge::try_reserve_in(&UPLOADED_CARD_BYTES, bytes, cap)
+    }
+
+    fn account(bytes: u64) -> UploadedCardCharge<'static> {
+        UploadedCardCharge::account_in(&UPLOADED_CARD_BYTES, bytes)
+    }
+
+    fn commit(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for UploadedCardCharge<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
@@ -417,10 +511,8 @@ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 const WINDOW_MAPPED_MOST_SMALL: u64 = 128 << 20;
 
 fn window_mapped_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
-    if let Some(raw) = override_mb
-        && let Ok(mb) = raw.trim().parse::<u64>()
-    {
-        return mb.saturating_mul(1 << 20);
+    if let Some(bytes) = parse_mb_override(override_mb) {
+        return bytes;
     }
     if budget.is_some_and(crate::cardmem::is_small_budget) {
         WINDOW_MAPPED_MOST_SMALL
@@ -435,12 +527,13 @@ fn window_mapped_most() -> u64 {
         return most;
     }
     let override_mb = std::env::var("LARP_SHADOW_MAPPED_MB").ok();
-    let figures = crate::cardmem::figures();
-    if override_mb.is_none() && figures.is_none() {
+    let parsed = parse_mb_override(override_mb.as_deref());
+    let budget = crate::cardmem::figures().map(|f| f.budget).filter(|&b| b != 0);
+    if parsed.is_none() && budget.is_none() {
         return WINDOW_MAPPED_MOST;
     }
     *MOST.get_or_init(|| {
-        let cap = window_mapped_most_for(override_mb.as_deref(), figures.map(|f| f.budget));
+        let cap = window_mapped_most_for(override_mb.as_deref(), budget);
         if cap != WINDOW_MAPPED_MOST {
             tracing::info!(
                 cap_mb = cap >> 20,
@@ -1950,8 +2043,7 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// For the reservations' lines: [`OWNED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+/// For the reservations' and cardmem summary lines: [`OWNED_LIVE`].
 pub(crate) fn owned_copies() -> [u64; 3] {
     std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1995,11 +2087,19 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// many, and their buffers' logical bytes (VRAM or over-target `L0` spill;
 /// `hostmem` accounts actual placement by heap). Not among [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Aligned bytes of live [`Shadow::uploaded_copy`] buffers placed in card VRAM
+/// (excludes `L0` shared-RAM spills; capped by [`uploaded_card_most`] on 6 GB
+/// cards).
+static UPLOADED_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// For the buffer objects' lines: [`UPLOADED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+/// For the buffer objects' and cardmem summary lines: [`UPLOADED_LIVE`].
 pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
+}
+
+/// Live card-resident [`Shadow::uploaded_copy`] bytes (`UPLOADED_CARD_BYTES`).
+pub(crate) fn uploaded_card_bytes() -> u64 {
+    UPLOADED_CARD_BYTES.load(Ordering::Relaxed)
 }
 
 impl Drop for Shadow {
@@ -2015,8 +2115,12 @@ impl Drop for Shadow {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
+            let aligned = self.len.next_multiple_of(1 << 16);
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(aligned, Ordering::Relaxed);
+            if self.uploaded_on_card {
+                UPLOADED_CARD_BYTES.fetch_sub(aligned, Ordering::Relaxed);
+            }
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2536,6 +2640,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            uploaded_on_card: false,
             object_direct: None,
             readback: None,
             held: Default::default(),
@@ -2834,11 +2939,15 @@ impl Shadow {
         let host = host()?;
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
-        // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
-            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
-        } else {
-            None
+        // cannot be made, as before. Evaluated only when the copy is placed in
+        // card VRAM (respecting `uploaded_card_most()` and `card_room`).
+        let try_direct = || {
+            if crate::bufobj::direct_wanted() {
+                host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                    .filter(|(_, map)| !map.is_null())
+            } else {
+                None
+            }
         };
         let try_shared = || {
             crate::ownedslab::shadow_buffer(size, true)
@@ -2873,45 +2982,81 @@ impl Shadow {
             reservation.commit();
             Ok(buffer)
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => {
-                let tight = crate::cardmem::tight_budget();
-                let card_room = if !tight {
-                    true
-                } else if crate::cardmem::small_budget() {
-                    crate::cardmem::has_placement_room(size)
-                } else {
-                    crate::cardmem::may_grow(size)
-                };
-                let spill_now = tight && !card_room && healthy_ram_for_spill();
-                if spill_now {
-                    match try_shared() {
-                        Some((buffer, placed)) => (buffer, None, placed),
-                        None => (alloc_card_uav(false).ok()?, None, None),
+        let tight = crate::cardmem::tight_budget();
+        let cap = uploaded_card_most();
+        let card_room = if !tight {
+            true
+        } else if crate::cardmem::small_budget() {
+            crate::cardmem::has_placement_room(size)
+        } else {
+            crate::cardmem::may_grow(size)
+        };
+        // On 6 GB cards (`cap == UPLOADED_CARD_MOST_SMALL`) or when explicitly
+        // capped (`LARP_UPLOADED_CARD_MB`), reserve against the card VRAM cap
+        // before attempting any VRAM allocation (including `LARP_OBJECT_DIRECT=1`)
+        // so world-load read-only `bufobj` copies spill excess bytes to healthy
+        // system RAM (`L0`) instead of permanently locking local VRAM before
+        // `Textures` and `RayTracing` arrive. Host RAM is queried lazily only
+        // when over cap/room or after an allocation fallback, avoiding syscalls
+        // on uncapped 8 GB+ fast paths.
+        let card_charge = if card_room {
+            UploadedCardCharge::try_reserve(size, cap)
+        } else {
+            None
+        };
+        let spill_now = card_charge.is_none()
+            && (tight || cap != u64::MAX)
+            && healthy_ram_for_spill();
+        let (buffer, object_direct, slab, card_charge) = if spill_now {
+            match try_shared() {
+                Some((buffer, placed)) => (buffer, None, placed, None),
+                None => match try_direct() {
+                    Some((buffer, map)) => (
+                        buffer,
+                        Some(Box::new(objdirect::Direct::new(map))),
+                        None,
+                        Some(UploadedCardCharge::account(size)),
+                    ),
+                    None => (
+                        alloc_card_uav(false).ok()?,
+                        None,
+                        None,
+                        Some(UploadedCardCharge::account(size)),
+                    ),
+                },
+            }
+        } else {
+            let card_charge = card_charge.unwrap_or_else(|| UploadedCardCharge::account(size));
+            if let Some((buffer, map)) = try_direct() {
+                (buffer, Some(Box::new(objdirect::Direct::new(map))), None, Some(card_charge))
+            } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+                (buffer, None, Some(placed), Some(card_charge))
+            } else if tight {
+                match alloc_card_uav(true) {
+                    Ok(buffer) => (buffer, None, None, Some(card_charge)),
+                    Err(CardAllocErr::DriverFailed) => {
+                        drop(card_charge);
+                        let (buffer, placed) = if healthy_ram_for_spill() { try_shared()? } else { return None };
+                        (buffer, None, placed, None)
                     }
-                } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
-                    (buffer, None, Some(placed))
-                } else if tight {
-                    match alloc_card_uav(true) {
-                        Ok(buffer) => (buffer, None, None),
-                        Err(CardAllocErr::DriverFailed) => {
-                            let (buffer, placed) = if healthy_ram_for_spill() { try_shared()? } else { return None };
-                            (buffer, None, placed)
-                        }
-                        Err(CardAllocErr::OverTarget) => {
-                            if healthy_ram_for_spill()
-                                && let Some((buffer, placed)) = try_shared()
-                            {
-                                (buffer, None, placed)
-                            } else {
-                                (alloc_card_uav(false).ok()?, None, None)
-                            }
+                    Err(CardAllocErr::OverTarget) => {
+                        drop(card_charge);
+                        if healthy_ram_for_spill()
+                            && let Some((buffer, placed)) = try_shared()
+                        {
+                            (buffer, None, placed, None)
+                        } else {
+                            (
+                                alloc_card_uav(false).ok()?,
+                                None,
+                                None,
+                                Some(UploadedCardCharge::account(size)),
+                            )
                         }
                     }
-                } else {
-                    (alloc_card_uav(false).ok()?, None, None)
                 }
+            } else {
+                (alloc_card_uav(false).ok()?, None, None, Some(card_charge))
             }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -2921,6 +3066,10 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        if let Some(charge) = card_charge {
+            charge.commit();
+            shadow.uploaded_on_card = true;
+        }
         shadow.object_direct = object_direct;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -8081,5 +8230,42 @@ mod wide_chunk_tests {
         // < 1 GiB physical RAM or (< 2 GiB phys && < 4 GiB commit) refuses spill.
         assert!(!Shadow::uploaded_prefers_shared(true, false, true, Some((GIB - 1, 20 * GIB))));
         assert!(!Shadow::uploaded_prefers_shared(true, false, true, Some((2 * GIB - 1, 4 * GIB - 1))));
+    }
+
+    #[test]
+    fn six_gb_budget_caps_uploaded_card_vram_and_charge_rolls_back_cleanly() {
+        use super::{UPLOADED_CARD_MOST_SMALL, UploadedCardCharge, uploaded_card_most_for};
+        const MIB: u64 = 1 << 20;
+        // 6 GB card (~5226 MiB DXGI budget) caps read-only uploaded copies to 64 MiB VRAM.
+        assert_eq!(uploaded_card_most_for(None, Some(5226 * MIB)), UPLOADED_CARD_MOST_SMALL);
+        // 8 GB+ cards and unknown/zero budgets stay uncapped (u64::MAX).
+        assert_eq!(uploaded_card_most_for(None, Some(7270 * MIB)), u64::MAX);
+        assert_eq!(uploaded_card_most_for(None, None), u64::MAX);
+        assert_eq!(uploaded_card_most_for(None, Some(0)), u64::MAX);
+        // Explicit LARP_UPLOADED_CARD_MB override works on any budget (including 0).
+        assert_eq!(uploaded_card_most_for(Some("0"), Some(16 << 30)), 0);
+        assert_eq!(uploaded_card_most_for(Some("128"), Some(5226 * MIB)), 128 * MIB);
+        assert_eq!(uploaded_card_most_for(Some("invalid"), Some(5226 * MIB)), UPLOADED_CARD_MOST_SMALL);
+
+        // Exercise RAII UploadedCardCharge reservation, cap rejection, rollback, and commit.
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let cap = 64 * MIB;
+        let c1 = UploadedCardCharge::try_reserve_in(&counter, 40 * MIB, cap).expect("40 MiB fits");
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
+        assert!(UploadedCardCharge::try_reserve_in(&counter, 32 * MIB, cap).is_none());
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
+        let c2 = UploadedCardCharge::try_reserve_in(&counter, 24 * MIB, cap).expect("64 MiB exact fits");
+        assert_eq!(counter.load(Ordering::Relaxed), 64 * MIB);
+        // Uncommitted drop rolls back cleanly.
+        drop(c2);
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
+        // Committed charge persists until owner drops it.
+        c1.commit();
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
+        // Emergency account_in records bytes even over cap and rolls back if uncommitted.
+        let emergency = UploadedCardCharge::account_in(&counter, 32 * MIB);
+        assert_eq!(counter.load(Ordering::Relaxed), 72 * MIB);
+        drop(emergency);
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
     }
 }

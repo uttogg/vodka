@@ -745,6 +745,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
     tracing::info!(
         pools = %pools,
+        // 64 KiB-aligned logical byte totals (excluding ownedslab heap slack).
+        copies_owned_mb = mb(crate::shadow::owned_copies()[1]),
+        copies_uploaded_card_mb = mb(crate::shadow::uploaded_card_bytes()),
+        copies_uploaded_total_mb = mb(crate::shadow::uploaded_copies()[1]),
         ram_mb,
         committed_mb,
         pc_ram_free_mb,
