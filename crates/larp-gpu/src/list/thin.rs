@@ -874,12 +874,13 @@ fn handoff(
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
 /// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
-///   only while translating a `required` recording for a blocked submission (or a
-///   recording a waiter is actively blocked on).
+///   6C/8C CPUs (#2091), with instant priority inheritance to `HIGHEST` (+2) only
+///   while translating a `required` recording for a blocked submission (or a
+///   recording a waiter is actively blocked on), so a translator carrying the
+///   submission critical path outranks every non-realtime title thread.
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `HIGHEST` (+2) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -908,7 +909,7 @@ impl PriorityMode {
     fn peak_priority(self) -> i32 {
         match self {
             Self::Normal | Self::NormalUnthrottled => 0,
-            Self::Demand | Self::AboveNormal => 1,
+            Self::Demand | Self::AboveNormal => 2,
         }
     }
 
@@ -916,8 +917,8 @@ impl PriorityMode {
         match self {
             Self::Normal => "normal",
             Self::NormalUnthrottled => "normal-unthrottled",
-            Self::Demand => "demand_above_normal",
-            Self::AboveNormal => "above_normal",
+            Self::Demand => "demand_high",
+            Self::AboveNormal => "high",
         }
     }
 }
@@ -980,7 +981,7 @@ fn duplicate_current_thread_handle() -> usize {
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
     };
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
@@ -990,7 +991,7 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = if above_normal { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
@@ -3480,16 +3481,18 @@ mod scheduler_tests {
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
         for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
-            assert_eq!(priority_for(asked), 1);
+            assert_eq!(priority_for(asked), 2);
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
+            assert_eq!(PriorityMode::parse(asked).label(), "demand_high");
         }
         for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
             assert_eq!(priority_for(Some(asked)), 0);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal);
         }
         for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
-            assert_eq!(priority_for(Some(asked)), 1);
+            assert_eq!(priority_for(Some(asked)), 2);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
+            assert_eq!(PriorityMode::parse(Some(asked)).label(), "high");
         }
     }
 

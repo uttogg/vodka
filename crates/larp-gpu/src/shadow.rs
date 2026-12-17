@@ -146,6 +146,10 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// Of such a copy: placed in a slab on pages, its buffer
+    /// `crate::ownedslab::grain` of `len` and not `len` on 64 KiB
+    /// ([`Shadow::owned_width`]).
+    tight: bool,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -407,6 +411,15 @@ impl<'a> UploadedCardCharge<'a> {
 
     fn account(bytes: u64) -> UploadedCardCharge<'static> {
         UploadedCardCharge::account_in(&UPLOADED_CARD_BYTES, bytes)
+    }
+
+    /// Releases the unused reservation when a card-resident upload lands in a
+    /// tight-aligned 4 KiB slab slot smaller than its 64 KiB upper bound.
+    fn shrink_to(&mut self, new_bytes: u64) {
+        if self.active && new_bytes < self.bytes {
+            self.counter.fetch_sub(self.bytes - new_bytes, Ordering::Relaxed);
+            self.bytes = new_bytes;
+        }
     }
 
     fn commit(mut self) {
@@ -2127,7 +2140,7 @@ impl Drop for Shadow {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
-            let aligned = self.len.next_multiple_of(1 << 16);
+            let aligned = self.owned_width();
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(aligned, Ordering::Relaxed);
             if self.uploaded_on_card {
@@ -2136,14 +2149,15 @@ impl Drop for Shadow {
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            let width = self.owned_width();
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(width, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(width, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2470,12 +2484,20 @@ impl Shadow {
     }
 
     /// Bytes from a title address to the end of the host buffer: a copy in
-    /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// the card's memory is made on 64 KiB or on pages
+    /// ([`Shadow::owned_width`]), so a view the host wants on 256 bytes has
+    /// room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.owned_width() } else { self.len };
         (self.start + width).saturating_sub(address)
+    }
+
+    /// The bytes of the host buffer of a copy in the card's memory
+    /// ([`Shadow::owned_copy`], [`Shadow::uploaded_copy`],
+    /// [`Shadow::fed_copy`]): its title bytes on 64 KiB, or what
+    /// `crate::ownedslab::grain` sized it to where it is placed on pages.
+    fn owned_width(&self) -> u64 {
+        if self.tight { crate::ownedslab::grain(self.len) } else { self.len.next_multiple_of(1 << 16) }
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2693,6 +2715,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            tight: false,
             taken: false,
             pieces: false,
             fed: false,
@@ -2759,11 +2782,14 @@ impl Shadow {
             buffer
         });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // committed buffer is, and on pages where the host places so.
         let mut slab = None;
+        let mut tight = false;
         let pooled = pooled.or_else(|| {
-            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
+            let grain = crate::ownedslab::grain(len);
+            let (buffer, placed) = crate::ownedslab::owned_buffer(grain)?;
             slab = Some(placed);
+            tight = grain != size;
             Some(buffer)
         });
         let buffer = match pooled {
@@ -2778,6 +2804,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.tight = tight;
+        let size = shadow.owned_width();
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3065,6 +3093,8 @@ impl Shadow {
         let spill_now = card_charge.is_none()
             && (tight || cap != u64::MAX)
             && healthy_ram_for_spill();
+        let grain = crate::ownedslab::grain(len);
+        let mut placed_tight = false;
         let (buffer, object_direct, slab, card_charge) = if spill_now {
             match try_shared() {
                 Some((buffer, placed)) => (buffer, None, placed, None),
@@ -3084,10 +3114,14 @@ impl Shadow {
                 },
             }
         } else {
-            let card_charge = card_charge.unwrap_or_else(|| UploadedCardCharge::account(size));
+            let mut card_charge = card_charge.unwrap_or_else(|| UploadedCardCharge::account(size));
             if let Some((buffer, map)) = try_direct() {
                 (buffer, Some(Box::new(objdirect::Direct::new(map))), None, Some(card_charge))
-            } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+            } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(grain, false) {
+                placed_tight = grain != size;
+                if placed_tight {
+                    card_charge.shrink_to(grain);
+                }
                 (buffer, None, Some(placed), Some(card_charge))
             } else if tight {
                 match alloc_card_uav(true) {
@@ -3124,6 +3158,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.tight = placed_tight;
         if let Some(charge) = card_charge {
             charge.commit();
             shadow.uploaded_on_card = true;
@@ -3131,7 +3166,7 @@ impl Shadow {
         shadow.object_direct = object_direct;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(shadow.owned_width(), Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -8339,5 +8374,20 @@ mod wide_chunk_tests {
         assert_eq!(counter.load(Ordering::Relaxed), 72 * MIB);
         drop(emergency);
         assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
+        // Shrinking a reserved charge for tight-aligned 4 KiB slabs releases unused headroom
+        // immediately and rolls back or commits only the shrunk amount.
+        let mut tight = UploadedCardCharge::try_reserve_in(&counter, 64 << 10, cap).expect("64 KiB fits");
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB + (64 << 10));
+        tight.shrink_to(8 << 10);
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB + (8 << 10));
+        // Growing or no-op shrink_to does not alter the charge.
+        tight.shrink_to(64 << 10);
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB + (8 << 10));
+        drop(tight);
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB);
+        let mut tight_commit = UploadedCardCharge::try_reserve_in(&counter, 64 << 10, cap).expect("64 KiB fits");
+        tight_commit.shrink_to(12 << 10);
+        tight_commit.commit();
+        assert_eq!(counter.load(Ordering::Relaxed), 40 * MIB + (12 << 10));
     }
 }

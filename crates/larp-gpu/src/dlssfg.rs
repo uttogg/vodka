@@ -641,7 +641,10 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -2488,6 +2491,7 @@ fn streamline_frame(
                                 crate::framewarp::tag_new(old.as_ref(), field.as_ref().map(|f| &f.texture), |texture| {
                                     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                                     crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, texture);
+                                    crate::residency::set_resource(&host.device, texture, crate::residency::Priority::Critical);
                                 });
                                 drop(old);
                                 field_recorded = field.as_ref().is_some_and(|f| {

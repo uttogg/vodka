@@ -1440,14 +1440,23 @@ struct FedTableSrvEntry {
     shadow: bool,
 }
 
+/// A list's fed-heap raw SRV slots by range: a 256-entry direct-mapped
+/// front, and behind it every range the list gave a slot since the last
+/// clear. A front miss alone must not take another slot: each one is held
+/// until the list's submission has run, so a busy list (thousands of
+/// distinct ranges, more than the front holds) would take a new slot at
+/// every bind of an evicted range and run the dynamic slots out (#3971).
+/// The map keeps v0.7.6's one slot per range and list.
 struct FedTableSrvCache {
     entries: [FedTableSrvEntry; 256],
     epoch: u16,
+    /// `(heap, at, len)` -> `(slot, bias, shadow)`, cleared with the front.
+    spill: crate::host::FastMap<(usize, u64, u32), (u32, u32, bool)>,
 }
 
 impl Default for FedTableSrvCache {
     fn default() -> Self {
-        Self { entries: [FedTableSrvEntry::default(); 256], epoch: 1 }
+        Self { entries: [FedTableSrvEntry::default(); 256], epoch: 1, spill: Default::default() }
     }
 }
 
@@ -1459,19 +1468,33 @@ impl FedTableSrvCache {
     }
 
     #[inline]
-    fn get(&self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
+    fn get(&mut self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
         let e = &self.entries[Self::index(key)];
-        (e.epoch == self.epoch && (e.heap, e.at, e.len) == key && (!in_bundle || e.shadow))
-            .then_some((e.slot, e.bias))
+        if e.epoch == self.epoch && (e.heap, e.at, e.len) == key && (!in_bundle || e.shadow) {
+            return Some((e.slot, e.bias));
+        }
+        let &(slot, bias, shadow) = self.spill.get(&key)?;
+        if in_bundle && !shadow {
+            return None;
+        }
+        self.front(key, slot, bias, shadow);
+        Some((slot, bias))
     }
 
     #[inline]
     fn insert(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
+        self.front(key, slot, bias, shadow);
+        self.spill.insert(key, (slot, bias, shadow));
+    }
+
+    #[inline]
+    fn front(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
         let (heap, at, len) = key;
         self.entries[Self::index(key)] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
     }
 
     fn clear(&mut self) {
+        self.spill.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.entries.fill(FedTableSrvEntry::default());
@@ -7497,6 +7520,28 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Many named slots (a burst of views the title wrote): made ahead on
+        // helper threads and this one, so the loop below finds them made
+        // instead of making each in turn under the pass's lock
+        // (`crate::heappass`). In a diagnostics build only the named ones:
+        // the sweep's share is looked at before it is made.
+        #[cfg(feature = "diagnostics")]
+        let premade = &slots[..named];
+        #[cfg(not(feature = "diagnostics"))]
+        let premade = &slots[..];
+        if alive && premade.len() >= crate::heappass::MIN_SLOTS {
+            crate::heappass::premake(heap, host, premade);
+            if let Some(why) = crate::descriptor::host::device_removed() {
+                alive = false;
+                GONE.store(true, Ordering::Relaxed);
+                tracing::error!(
+                    why,
+                    slots = premade.len(),
+                    "host device: removed while parallel heap pass premade buffer views"
+                );
+                crate::host::log_removal_context();
+            }
+        }
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -15818,9 +15863,14 @@ mod promoted_stage_cache_tests {
         let other = (1..).map(|i| (7, key.1 + i * 16, 64))
             .find(|&k| FedTableSrvCache::index(k) == FedTableSrvCache::index(key)).unwrap();
         cache.insert(other, 11, 4, false);
-        assert_eq!(cache.get(key, false), None);
+        // An evicted range keeps its slot: the front refills from the spill.
+        assert_eq!(cache.entries[FedTableSrvCache::index(key)].slot, 11);
+        assert_eq!(cache.get(key, false), Some((10, 4)));
+        assert_eq!(cache.get(key, true), Some((10, 4)));
         assert_eq!(cache.get(other, false), Some((11, 4)));
+        assert_eq!(cache.get(other, true), None);
         cache.clear();
+        assert_eq!(cache.get(key, false), None);
         assert_eq!(cache.get(other, false), None);
         cache.epoch = 1;
         cache.insert(key, 12, 4, true);
@@ -15838,6 +15888,23 @@ mod promoted_stage_cache_tests {
             reset(&mut state);
             assert_eq!(state.fed_table_srv_cache.get(key, false), None);
         }
+    }
+
+    #[test]
+    fn fed_table_srv_cache_keeps_one_slot_per_range_past_the_front() {
+        // #3971: more distinct ranges than the 256-entry front must not ask
+        // for new slots when they are bound again in the same list.
+        let mut cache = FedTableSrvCache::default();
+        let keys: Vec<_> = (0..4096u64).map(|i| (7usize, 0x10_0000 + i * 256, 64u32)).collect();
+        for (n, &key) in keys.iter().enumerate() {
+            assert_eq!(cache.get(key, true), None);
+            cache.insert(key, n as u32, 0, true);
+        }
+        for (n, &key) in keys.iter().enumerate().rev() {
+            assert_eq!(cache.get(key, true), Some((n as u32, 0)));
+        }
+        cache.clear();
+        assert!(keys.iter().all(|&key| cache.get(key, false).is_none()));
     }
 
     #[test]

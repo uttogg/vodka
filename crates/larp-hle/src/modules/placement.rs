@@ -1120,9 +1120,10 @@ pub fn effective_frame_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
-/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+/// Caps title thread priority requests on all CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
-/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+/// every logical processor count; MiniXS #501). Keeping title threads at
+/// ABOVE_NORMAL leaves HIGHEST for the layer's submission-critical translators.
 fn title_priority_max() -> Option<i32> {
     static MAX: OnceLock<Option<i32>> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -1137,16 +1138,12 @@ fn title_priority_max() -> Option<i32> {
             }
         }
         let logical = effective_frame_threads();
-        if logical <= 12 {
-            tracing::info!(
-                max_priority = 1,
-                logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
-            );
-            Some(1)
-        } else {
-            None
-        }
+        tracing::info!(
+            max_priority = 1,
+            logical,
+            "title thread priority capped at ABOVE_NORMAL (+1) (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+        );
+        Some(1)
     })
 }
 
@@ -1236,6 +1233,13 @@ fn set_thread_priority(
     let result = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
     if result == 0 {
         return result;
+    }
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if (-2..=15).contains(&priority) {
+        let bit = 1u32 << (priority + 2) as u32;
+        if SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+            tracing::info!(requested = priority, applied = clamped, "title thread priority request");
+        }
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);

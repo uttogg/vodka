@@ -13,6 +13,9 @@
 //! outstanding submissions finish, reuse starts with a GPU clear before any reads or uploads.
 //! Shared buffers and the opt-out path only place into fresh ranges.
 //! Larger copies and failed placements fall back to committed buffers.
+//! Where the host places buffers with tight alignment, the reusable slots of
+//! copies under 64 KiB are on pages, in heaps apart from the slots on
+//! 64 KiB ([`grain`]): most of these copies hold a few KiB of title memory.
 //! Growth stays within twice the live bytes plus [`SLACK`] ([`may_grow`]).
 
 use std::collections::BTreeMap;
@@ -32,6 +35,12 @@ const HEAP: u64 = 16 << 20;
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
+/// The alignment of a reusable slot under [`ALIGN`] bytes where the host
+/// places such buffers with tight alignment (`crate::host::tight_alignment`).
+pub(crate) const PAGE: u64 = 1 << 12;
+/// The room a copy sized on pages keeps past its title bytes, for views
+/// that reach past their last element (`descriptor::host`'s `VIEW_SLACK`).
+pub(crate) const VIEW_ROOM: u64 = 4096;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
@@ -298,9 +307,13 @@ impl<H> ReuseHeap<H> {
 }
 
 struct ReuseSlabs<H> {
-    pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
+    /// By [`PoolKind`], then slots on 64 KiB and slots on pages.
+    pools: Mutex<[Vec<ReuseHeap<H>>; 4]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
+    /// Slots under [`ALIGN`] bytes are on [`PAGE`]: set once the host is
+    /// known to place such buffers with tight alignment.
+    pages: AtomicBool,
 }
 
 static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
@@ -325,7 +338,12 @@ fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) 
 
 impl<H> ReuseSlabs<H> {
     const fn new(counts: &'static Counts, over_budget: fn() -> bool) -> Self {
-        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+        Self {
+            pools: Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
+            counts,
+            over_budget,
+            pages: AtomicBool::new(false),
+        }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) {
@@ -347,7 +365,11 @@ impl<H: Clone> ReuseSlabs<H> {
         if size == 0 || size > LARGEST {
             return None;
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        // A buffer over 64 KiB needs 64 KiB of the host even with tight
+        // alignment, so page slots have heaps to themselves.
+        let pages = size < ALIGN && self.pages.load(Relaxed);
+        let bytes = size.next_multiple_of(if pages { PAGE } else { ALIGN });
+        let index = pool as usize * 2 + usize::from(pages);
         let counts = self.counts;
         let place = |heaps: &mut Vec<ReuseHeap<H>>| {
             // Minimum free space among fitting heaps, without sorting or
@@ -358,13 +380,19 @@ impl<H: Clone> ReuseSlabs<H> {
                 .min_by_key(|(h, _)| h.free_bytes)?;
             let needs_zero = h.take(offset, bytes);
             counts.live.fetch_add(bytes, Relaxed);
-            Some(Slot { slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero })
+            Some(Slot { slabs: self, index, pages, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero })
         };
         let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = place(&mut pools[pool as usize]) {
+        if let Some(hit) = place(&mut pools[index]) {
             return Some(hit);
         }
-        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
+        // A root constant buffer view has no size and is taken as 64 KiB
+        // (`crate::draw`), and a page slot ends within pages of its copy's
+        // last byte: a heap of page slots leaves its last 64 KiB unused, so
+        // that such a view of any of its copies ends inside the heap.
+        let usable = if pages { capacity.saturating_sub(ALIGN) } else { capacity };
+        if usable < bytes
+            || !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
             || !allow(capacity)
         {
             return None;
@@ -374,7 +402,7 @@ impl<H: Clone> ReuseSlabs<H> {
         drop(pools);
         let heap = make(capacity)?;
         let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
-        let heaps = &mut pools[pool as usize];
+        let heaps = &mut pools[index];
         if let Some(hit) = place(heaps) {
             drop(pools);
             drop(heap);
@@ -383,8 +411,8 @@ impl<H: Clone> ReuseSlabs<H> {
         counts.kept.fetch_add(capacity, Relaxed);
         book.published = true;
         heaps.push(ReuseHeap {
-            id: crate::host::fresh_id(), heap, size: capacity, zeroed_hwm: 0,
-            free: BTreeMap::new(), live_bytes: 0, free_bytes: capacity,
+            id: crate::host::fresh_id(), heap, size: usable, zeroed_hwm: 0,
+            free: BTreeMap::new(), live_bytes: 0, free_bytes: usable,
             empty_since: None, _book: book,
         });
         place(heaps)
@@ -395,7 +423,10 @@ impl<H: Clone> ReuseSlabs<H> {
 /// the reservation synchronously. The heap reference outlives the return.
 struct Slot<H: 'static> {
     slabs: &'static ReuseSlabs<H>,
-    pool: PoolKind,
+    /// Which of [`ReuseSlabs::pools`].
+    index: usize,
+    /// On [`PAGE`]: its buffer is made with tight alignment.
+    pages: bool,
     heap: H,
     heap_id: u64,
     offset: u64,
@@ -406,7 +437,7 @@ struct Slot<H: 'static> {
 impl<H> Drop for Slot<H> {
     fn drop(&mut self) {
         let mut pools = self.slabs.pools.lock().unwrap_or_else(|e| e.into_inner());
-        let heaps = &mut pools[self.pool as usize];
+        let heaps = &mut pools[self.index];
         let Some(index) = heaps.iter().position(|h| h.id == self.heap_id) else { return };
         heaps[index].give(self.offset, self.bytes);
         self.slabs.counts.live.fetch_sub(self.bytes, Relaxed);
@@ -423,7 +454,7 @@ impl<H> Drop for Slot<H> {
         // Reclaim the last empty spare when tight and over budget, querying
         // cardmem outside the pool lock to preserve lock ordering.
         let mut pools = self.slabs.pools.lock().unwrap_or_else(|e| e.into_inner());
-        let heaps = &mut pools[self.pool as usize];
+        let heaps = &mut pools[self.index];
         let spare = heaps.iter().position(|h| h.live_bytes == 0).map(|i| heaps.swap_remove(i));
         drop(pools);
         drop(spare);
@@ -639,8 +670,25 @@ fn place_owned<H: Clone>(
     allocate(slabs, size, kind, allow, make)
 }
 
+/// The bytes of the buffer of a local copy of `len` bytes of title memory
+/// ([`owned_buffer`], [`shadow_buffer`] not shared): `len` on [`ALIGN`], or
+/// where small reusable slots are on pages `len` and [`VIEW_ROOM`] on
+/// [`PAGE`], if that is under 64 KiB. A copy never gets less room past its
+/// title bytes than `VIEW_ROOM`, or than it had on 64 KiB where that was less.
+pub(crate) fn grain(len: u64) -> u64 {
+    grain_on(len, enabled() && reuse_enabled() && crate::host::tight_alignment())
+}
+
+fn grain_on(len: u64, pages: bool) -> u64 {
+    let paged = len.saturating_add(VIEW_ROOM).next_multiple_of(PAGE);
+    if pages && paged < ALIGN { paged } else { len.next_multiple_of(ALIGN) }
+}
+
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
+    if crate::host::tight_alignment() {
+        REUSE_SLABS.pages.store(true, Relaxed);
+    }
     let tight = crate::cardmem::tight_budget();
     let slot = REUSE_SLABS.allocate(
         pool, size, reuse_capacity(tight), !matches!(ZERO_SOURCE.get(), Some(None)),
@@ -652,8 +700,8 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
         zero_source()?;
     }
     let buffer = match pool {
-        PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
-        PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
+        PoolKind::Owned => host.owned_title_buffer_as(size, Some((&slot.heap, slot.offset)), slot.pages)?,
+        PoolKind::Uploaded => host.uav_buffer_from_as(&slot.heap, slot.offset, size, slot.pages)?,
     };
     let unknown = SlotTag::unknown(slot);
     // SAFETY: the resource retains the tag through its final COM release.
@@ -741,6 +789,11 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency::set_heap(
+        &host.device,
+        &heap,
+        if shared { crate::residency::Priority::Low } else { crate::residency::Priority::Elevated },
+    );
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
         shared,
@@ -1333,5 +1386,87 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn with_tight_alignment_small_slots_are_on_pages_in_heaps_of_their_own() {
+        let slabs = reusable(|| false);
+        slabs.pages.store(true, Relaxed);
+        let mut copies: Vec<_> = (0..16).map(|_| slot(slabs, PoolKind::Owned, PAGE)).collect();
+        let id = copies[0].heap_id;
+        for (i, copy) in copies.iter().enumerate() {
+            assert_eq!((copy.heap_id, copy.offset, copy.bytes, copy.pages), (id, i as u64 * PAGE, PAGE, true));
+        }
+        // Sixteen page copies take what one took on 64 KiB.
+        assert_eq!(slabs.counts.live.load(Relaxed), ALIGN);
+        assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
+        // A size off the page is rounded up to it.
+        let odd = slot(slabs, PoolKind::Owned, PAGE + 1);
+        assert_eq!((odd.heap_id, odd.offset, odd.bytes), (id, 16 * PAGE, 2 * PAGE));
+        // A copy of 64 KiB or more stays on 64 KiB, never among page slots.
+        let line = slot(slabs, PoolKind::Owned, ALIGN);
+        assert_ne!(line.heap_id, id);
+        assert_eq!((line.offset, line.bytes, line.pages), (0, ALIGN, false));
+        let more = slot(slabs, PoolKind::Owned, ALIGN + PAGE);
+        assert_eq!((more.heap_id, more.offset, more.bytes, more.pages), (line.heap_id, ALIGN, 2 * ALIGN, false));
+        assert_eq!(slabs.counts.kept.load(Relaxed), 8 * ALIGN);
+        // The page heap is full 64 KiB short of its end: a view taken as
+        // 64 KiB at its last copy ends inside the heap. A freed page is then
+        // the one reused, after a clear.
+        let fill = [15, 14, 1].map(|n| slot(slabs, PoolKind::Owned, n * PAGE));
+        assert!(fill.iter().all(|s| s.heap_id == id));
+        assert_eq!(fill[2].offset + fill[2].bytes, 3 * ALIGN);
+        drop(copies.remove(3));
+        let again = slot(slabs, PoolKind::Owned, PAGE);
+        assert_eq!((again.heap_id, again.offset, again.needs_zero), (id, 3 * PAGE, true));
+        assert_eq!(slabs.counts.kept.load(Relaxed), 8 * ALIGN);
+    }
+
+    #[test]
+    fn a_heap_of_page_slots_leaves_its_last_64_kib_unused() {
+        let slabs = reusable(|| false);
+        slabs.pages.store(true, Relaxed);
+        let pages = 3 * ALIGN / PAGE;
+        let held: Vec<_> = (0..pages).map(|_| slot(slabs, PoolKind::Owned, PAGE)).collect();
+        assert!(held.iter().all(|s| s.heap_id == held[0].heap_id && s.offset + ALIGN <= 4 * ALIGN));
+        assert_eq!(held.last().map(|s| s.offset + s.bytes), Some(3 * ALIGN));
+        // The next page goes to another heap, not to the last 64 KiB.
+        let next = slot(slabs, PoolKind::Owned, PAGE);
+        assert_ne!(next.heap_id, held[0].heap_id);
+        assert_eq!(next.offset, 0);
+        // Slots on 64 KiB use their heap to its end, as before.
+        let lines: Vec<_> = (0..4).map(|_| slot(slabs, PoolKind::Owned, ALIGN)).collect();
+        assert!(lines.iter().all(|s| s.heap_id == lines[0].heap_id));
+        assert_eq!(lines[3].offset + lines[3].bytes, 4 * ALIGN);
+    }
+
+    #[test]
+    fn page_slots_are_only_for_copies_under_64_kib_and_only_when_asked() {
+        let slabs = reusable(|| false);
+        let whole = slot(slabs, PoolKind::Uploaded, PAGE);
+        assert_eq!((whole.offset, whole.bytes, whole.pages), (0, ALIGN, false));
+        slabs.pages.store(true, Relaxed);
+        let page = slot(slabs, PoolKind::Uploaded, PAGE);
+        assert_ne!(page.heap_id, whole.heap_id);
+        assert_eq!((page.offset, page.bytes, page.pages), (0, PAGE, true));
+        let owned = slot(slabs, PoolKind::Owned, PAGE);
+        assert_ne!(owned.heap_id, page.heap_id);
+    }
+
+    #[test]
+    fn a_copy_sized_on_pages_keeps_room_for_a_view_and_never_takes_more() {
+        assert_eq!(grain_on(1, false), ALIGN);
+        assert_eq!(grain_on(1, true), 2 * PAGE);
+        assert_eq!(grain_on(PAGE, true), 2 * PAGE);
+        assert_eq!(grain_on(ALIGN - VIEW_ROOM, true), ALIGN);
+        assert_eq!(grain_on(ALIGN, true), ALIGN);
+        assert_eq!(grain_on(ALIGN + 1, true), 2 * ALIGN);
+        assert_eq!(grain_on(ALIGN - VIEW_ROOM - PAGE, true), ALIGN - PAGE);
+        for len in [1, 100, PAGE - 1, PAGE, PAGE + 1, ALIGN - VIEW_ROOM - 1, ALIGN - 1, ALIGN, ALIGN + 1, 3 * ALIGN + 77, LARGEST] {
+            let (whole, pages) = (grain_on(len, false), grain_on(len, true));
+            assert!(pages <= whole && pages % PAGE == 0 && pages >= len, "{len}");
+            assert!(pages < ALIGN || pages % ALIGN == 0, "{len}");
+            assert!(pages - len >= (whole - len).min(VIEW_ROOM), "{len}");
+        }
     }
 }

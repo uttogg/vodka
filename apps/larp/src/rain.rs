@@ -70,6 +70,67 @@ fn blend_rain(prev: f32, next_idx: i32, next: f32, interp: f32) -> f32 {
     }
 }
 
+/// Overtime transition progress matching the title's completion formula
+/// (`1.0 - min(1.0, over_rem_ms / over_dur_ms)`).
+fn overtime_interp(dur_ms: f32, rem_ms: f32) -> f32 {
+    if dur_ms.is_finite() && dur_ms > 0.0 && rem_ms.is_finite() {
+        (1.0 - (rem_ms / dur_ms).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Response curve for mapping blended weather rain (`0.0..=1.0`) to
+/// `RAIN_FX_OVERRIDE` (`LARP_RAIN_INTENSITY`):
+/// - `Sqrt(scale)` (default `scale = 1.0`): perceptually lifts light drizzle /
+///   shower / sun-shower blends (e.g. `0.35 -> 0.59`) so airborne falling rain
+///   streaks remain clearly visible alongside ground/vehicle droplets while
+///   keeping `0.0 -> 0.0` (dry weather untouched) and capping at `1.0`.
+/// - `Linear`: exact 1:1 `amount.clamp(0.0, 1.0)` (`LARP_RAIN_INTENSITY=linear|raw`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RainCurve {
+    Linear,
+    Sqrt(f32),
+}
+
+impl RainCurve {
+    fn parse(value: Option<&str>) -> Self {
+        let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Sqrt(1.0);
+        };
+        if raw.eq_ignore_ascii_case("linear") || raw.eq_ignore_ascii_case("raw") {
+            return Self::Linear;
+        }
+        if let Ok(scale) = raw.parse::<f32>()
+            && scale.is_finite()
+            && scale > 0.0
+        {
+            return Self::Sqrt(scale.clamp(0.25, 2.0));
+        }
+        Self::Sqrt(1.0)
+    }
+
+    fn apply(self, amount: f32) -> f32 {
+        if !amount.is_finite() || amount <= 0.0 {
+            return 0.0;
+        }
+        let clamped = amount.min(1.0);
+        match self {
+            Self::Linear => clamped,
+            Self::Sqrt(scale) => (clamped.sqrt() * scale).clamp(0.0, 1.0),
+        }
+    }
+}
+
+fn rain_curve() -> RainCurve {
+    static CURVE: OnceLock<RainCurve> = OnceLock::new();
+    *CURVE.get_or_init(|| {
+        let curve = RainCurve::parse(std::env::var("LARP_RAIN_INTENSITY").ok().as_deref());
+        tracing::info!(?curve, "rain fix: airborne streak response curve (LARP_RAIN_INTENSITY)");
+        curve
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MappedRegion {
     base: usize,
@@ -325,7 +386,7 @@ impl Types {
     fn sample(
         &self,
         index: usize,
-        old: &[Option<Patch>; 2],
+        old: &[Option<Patch>; 3],
         cache: &mut MappedCache,
     ) -> Option<(f32, Option<Patch>)> {
         let current = self.preset(index)?;
@@ -365,7 +426,7 @@ impl Types {
     fn plan(
         &self,
         blend: Blend,
-        old: &[Option<Patch>; 2],
+        old: &[Option<Patch>; 3],
         cache: &mut MappedCache,
     ) -> Option<Plan> {
         let (prev, a) = self.sample(usize::try_from(blend.prev).ok()?, old, cache)?;
@@ -374,11 +435,24 @@ impl Types {
         } else {
             self.sample(usize::try_from(blend.next).ok()?, old, cache)?
         };
-        let amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
+        let base_amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
+        let (amount, c) = if let Some((over_idx, over_t)) = blend.over {
+            let (over, patch) = if over_idx == blend.prev {
+                (prev, None)
+            } else if over_idx == blend.next {
+                (next, None)
+            } else {
+                self.sample(usize::try_from(over_idx).ok()?, old, cache)?
+            };
+            let t = sanitize_interp(over_t);
+            (base_amount * (1.0 - t) + over * t, patch)
+        } else {
+            (base_amount, None)
+        };
         if amount <= 0.0 {
             return None;
         }
-        let patches = [a, b];
+        let patches = [a, b, c];
         if patches != *old && patches.iter().any(Option::is_some) {
             for base in RAINY_BASE_TYPES {
                 if preset_rain_with(self.preset(base)?, cache)? <= 0.0 {
@@ -388,7 +462,8 @@ impl Types {
         }
         Some(Plan {
             patches,
-            intensity: amount.min(1.0),
+            raw_amount: amount.min(1.0),
+            intensity: rain_curve().apply(amount),
         })
     }
 
@@ -415,21 +490,27 @@ struct Blend {
     prev: i32,
     next: i32,
     interp: f32,
+    /// Active overtime target `(over_type_idx, progress 0..=1)` crossfading
+    /// from the underlying `(prev, next, interp)` blend without rain drop-out.
+    over: Option<(i32, f32)>,
 }
 
 struct Plan {
-    patches: [Option<Patch>; 2],
+    patches: [Option<Patch>; 3],
+    raw_amount: f32,
     intensity: f32,
 }
 
 #[derive(Default)]
 struct State {
     table: Option<Types>,
-    patches: [Option<Patch>; 2],
+    patches: [Option<Patch>; 3],
     // Original and last written bits, so even a nonstandard override round-trips exactly.
     fx: Option<(u32, u32)>,
-    // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
-    logged_active: Option<(i32, i32, u8)>,
+    // Last raw blended rain amount from the current active plan (for diagnostics).
+    last_raw_amount: f32,
+    // Last logged engagement state: Some((prev, next, over, patched_count, quantized_intensity)) when active, None when idle.
+    logged_active: Option<(i32, i32, i32, u8, u8)>,
     // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
     last_roots: (usize, usize),
     mapped_cache: MappedCache,
@@ -452,12 +533,12 @@ impl State {
         };
         if self.table.is_some_and(|old| old.table != types.table) {
             self.release_fx(fx);
-            self.patches = [None; 2];
+            self.patches = [None; 3];
         }
         self.table = Some(types);
         let plan = blend.and_then(|b| types.plan(b, &self.patches, &mut self.mapped_cache));
-        let wanted = plan.as_ref().map_or([None; 2], |p| p.patches);
-        let mut kept_unresolved = [None; 2];
+        let wanted = plan.as_ref().map_or([None; 3], |p| p.patches);
+        let mut kept_unresolved = [None; 3];
         let mut unresolved_n = 0usize;
         for &patch in self.patches.iter().flatten() {
             if !wanted.contains(&Some(patch)) {
@@ -508,16 +589,18 @@ impl State {
                 for &p in wanted[..i].iter().chain(&self.patches).flatten() {
                     types.restore(p, &mut self.mapped_cache);
                 }
-                self.patches = [None; 2];
+                self.patches = [None; 3];
                 self.release_fx(fx);
                 return;
             }
         }
         self.patches = wanted;
         let Some(plan) = plan else {
+            self.last_raw_amount = 0.0;
             self.release_fx(fx);
             return;
         };
+        self.last_raw_amount = plan.raw_amount;
         let now = fx.load(Ordering::Relaxed);
         let owned = self.fx.filter(|&(_, mine)| mine == now);
         if owned.is_none() {
@@ -551,8 +634,9 @@ struct Site {
 static SITE: OnceLock<Site> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State {
     table: None,
-    patches: [None; 2],
+    patches: [None; 3],
     fx: None,
+    last_raw_amount: 0.0,
     logged_active: None,
     last_roots: (0, 0),
     mapped_cache: MappedCache::new(),
@@ -577,6 +661,9 @@ fn valid_image(base: usize, size: usize, w: &Weather) -> bool {
         (RAIN_FX_OVERRIDE, 4),
         (g.on_mission_flag, 1),
         (g.atmos_preset_mgr_ptr, 8),
+        (g.over_type_idx, 4),
+        (g.over_dur_ms, 4),
+        (g.over_rem_ms, 4),
         (g.force_type_idx, 4),
         (g.override_type_idx, 4),
     ];
@@ -618,8 +705,9 @@ impl Site {
         self.mission_or_cutscene_with(&mut cache)
     }
 
-    /// Resolve the active weather blend, honoring forced/overridden weather indices
-    /// before falling back to the dynamic cycle's prev/next/interp fields.
+    /// Resolve the active weather blend, honoring forced, overtime-transition,
+    /// and overridden weather indices before falling back to the dynamic
+    /// cycle's prev/next/interp fields.
     fn active_blend(&self) -> Blend {
         let g = &self.globals;
         // SAFETY: valid_image checked each fixed global before installation.
@@ -630,20 +718,43 @@ impl Site {
                     prev: override_idx,
                     next: -1,
                     interp: 0.0,
+                    over: None,
                 };
             }
             let force_idx = word(self.base + g.force_type_idx) as i32;
-            if force_idx >= 0 {
+            let (prev, next, interp) = if force_idx >= 0 {
+                (force_idx, -1, 0.0)
+            } else {
+                (
+                    word(self.base + PREV_TYPE_IDX) as i32,
+                    word(self.base + NEXT_TYPE_IDX) as i32,
+                    f32::from_bits(word(self.base + INTERP)),
+                )
+            };
+            let over_idx = word(self.base + g.over_type_idx) as i32;
+            if over_idx >= 0 {
+                if prev < 0 || (prev == over_idx && (next < 0 || next == over_idx)) {
+                    return Blend {
+                        prev: over_idx,
+                        next: -1,
+                        interp: 0.0,
+                        over: None,
+                    };
+                }
+                let dur_ms = f32::from_bits(word(self.base + g.over_dur_ms));
+                let rem_ms = f32::from_bits(word(self.base + g.over_rem_ms));
                 return Blend {
-                    prev: force_idx,
-                    next: -1,
-                    interp: 0.0,
+                    prev,
+                    next,
+                    interp,
+                    over: Some((over_idx, overtime_interp(dur_ms, rem_ms))),
                 };
             }
             Blend {
-                prev: word(self.base + PREV_TYPE_IDX) as i32,
-                next: word(self.base + NEXT_TYPE_IDX) as i32,
-                interp: f32::from_bits(word(self.base + INTERP)),
+                prev,
+                next,
+                interp,
+                over: None,
             }
         }
     }
@@ -663,7 +774,7 @@ pub(crate) unsafe fn tick() {
 
 // Same safety requirements as tick, with a validated site and exclusive state.
 unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
-    if !enabled && state.fx.is_none() && state.patches == [None; 2] {
+    if !enabled && state.fx.is_none() && state.patches == [None; 3] {
         return;
     }
     // SAFETY: on the weather thread after its update. All globals were checked
@@ -690,18 +801,25 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
                 prev: -1,
                 next: -1,
                 interp: 0.0,
+                over: None,
             });
+            let over = b.over.map_or(-1, |(idx, _)| idx);
             let patched = state.patches.iter().flatten().count() as u8;
-            (b.prev, b.next, patched, f32::from_bits(mine))
+            let intensity = f32::from_bits(mine);
+            let bucket = (intensity.clamp(0.0, 1.0) * 5.0).round() as u8;
+            (b.prev, b.next, over, patched, bucket, b.interp, state.last_raw_amount, intensity)
         });
-        let compact = active_key.map(|(p, n, c, _)| (p, n, c));
+        let compact = active_key.map(|(p, n, o, c, b, _, _, _)| (p, n, o, c, b));
         if compact != state.logged_active {
             state.logged_active = compact;
-            if let Some((prev, next, patched, intensity)) = active_key {
+            if let Some((prev, next, over, patched, _, interp, raw_amount, intensity)) = active_key {
                 tracing::info!(
                     prev,
                     next,
+                    over,
+                    interp,
                     patched,
+                    raw_amount,
                     intensity,
                     "rain fix: driving falling rain"
                 );
@@ -804,11 +922,13 @@ mod tests {
         prev: 17,
         next: -1,
         interp: 1.0,
+        over: None,
     };
     const DRY: Blend = Blend {
         prev: 0,
         next: -1,
         interp: 0.0,
+        over: None,
     };
 
     // Synthetic title layout, including real pointers and the field offsets used by the hook.
@@ -890,12 +1010,12 @@ mod tests {
                 }),
                 &world.fx,
             );
-            assert_eq!(world.intensity(), 0.375);
+            assert_eq!(world.intensity(), rain_curve().apply(0.375));
             assert_eq!(types.preset(17), types.preset(8));
             assert_eq!(types.preset(18), Some(world.dry.as_ptr() as usize));
             state.update(Some(types), Some(Blend { next: 18, ..WET }), &world.fx);
             assert_eq!(types.preset(18), types.preset(8));
-            assert_eq!(world.intensity(), 0.75);
+            assert_eq!(world.intensity(), rain_curve().apply(0.75));
             state.update(Some(types), stop, &world.fx);
             for index in [17, 18] {
                 assert_eq!(types.preset(index), Some(world.dry.as_ptr() as usize));
@@ -932,9 +1052,9 @@ mod tests {
         let full = world.init();
         let mut state = State::default();
         // Patch index 18 at count = 19.
-        state.update(Some(full), Some(Blend { prev: 18, next: -1, interp: 0.0 }), &world.fx);
+        state.update(Some(full), Some(Blend { prev: 18, next: -1, interp: 0.0, over: None }), &world.fx);
         assert_eq!(full.preset(18), full.preset(8));
-        assert_eq!(world.intensity(), 0.75);
+        assert_eq!(world.intensity(), rain_curve().apply(0.75));
         // Transiently shrunk count = 18 at the same table address hides index 18.
         let shrunk = Types::checked(full.table, 18).unwrap();
         state.update(Some(shrunk), None, &world.fx);
@@ -953,7 +1073,7 @@ mod tests {
         // valid -> unavailable (None) -> same table -> off
         state.update(Some(types), Some(WET), &world.fx);
         assert_eq!(types.preset(17), types.preset(8));
-        assert_eq!(world.intensity(), 0.75);
+        assert_eq!(world.intensity(), rain_curve().apply(0.75));
         state.update(None, Some(WET), &world.fx);
         assert_eq!(world.intensity(), -1.0);
         // Same table returns while Rain Fix is now disabled: original preset restores.
@@ -979,9 +1099,10 @@ mod tests {
 
         // Once the game clears its override back to -1.0, Rain Fix drives it,
         // then yields immediately if the game writes a new non-negative value mid-rain.
+        let expected = rain_curve().apply(0.75);
         world.fx.store((-1.0f32).to_bits(), Ordering::Relaxed);
         state.update(Some(types), Some(WET), &world.fx);
-        assert_eq!(world.intensity(), 0.75);
+        assert_eq!(world.intensity(), expected);
         types.slot(17).unwrap().store(0, Ordering::Relaxed);
         world.fx.store(0.1f32.to_bits(), Ordering::Relaxed);
         state.update(Some(types), Some(WET), &world.fx);
@@ -993,7 +1114,7 @@ mod tests {
         // Once the game resets FX back to -1.0, Rain Fix resumes cleanly.
         world.fx.store((-1.0f32).to_bits(), Ordering::Relaxed);
         state.update(Some(types), Some(WET), &world.fx);
-        assert_eq!(world.intensity(), 0.75);
+        assert_eq!(world.intensity(), expected);
         state.update(Some(types), None, &world.fx);
         assert_eq!(world.intensity(), -1.0);
         assert_eq!(types.preset(17), Some(0));
@@ -1028,7 +1149,7 @@ mod tests {
         world.wet[6].store(1.5f32.to_bits(), Ordering::Relaxed);
         let mut state = State::default();
         state.update(Some(types), Some(Blend { prev: 8, ..WET }), &world.fx);
-        assert_eq!(state.patches, [None; 2]);
+        assert_eq!(state.patches, [None; 3]);
         assert_eq!(world.intensity(), 1.0);
         state.update(Some(types), Some(DRY), &world.fx);
         assert_eq!(world.intensity(), -1.0);
@@ -1044,6 +1165,8 @@ mod tests {
         let mgr = AtomicUsize::new(manager.as_ptr() as usize);
         let force = AtomicU32::new(17);
         let over = AtomicU32::new(17);
+        let over_dur = AtomicU32::new(10_000.0f32.to_bits());
+        let over_rem = AtomicU32::new(4_000.0f32.to_bits());
         let override_type = AtomicU32::new(u32::MAX);
         let script = AtomicU32::new(17);
         let globals = WeatherGlobals {
@@ -1053,6 +1176,8 @@ mod tests {
             atmos_preset_mgr_ptr: mgr.as_ptr() as usize,
             force_type_idx: force.as_ptr() as usize,
             over_type_idx: over.as_ptr() as usize,
+            over_dur_ms: over_dur.as_ptr() as usize,
+            over_rem_ms: over_rem.as_ptr() as usize,
             override_type_idx: override_type.as_ptr() as usize,
             script_trans_prev: script.as_ptr() as usize,
             script_trans_next: script.as_ptr() as usize,
@@ -1071,9 +1196,24 @@ mod tests {
                 prev: 17,
                 next: -1,
                 interp: 0.0,
+                over: None,
             }
         );
-        // Override takes precedence over force.
+        // Overtime transition into a different wet weather blends from the current forced weather.
+        force.store(0, Ordering::Relaxed);
+        over.store(18, Ordering::Relaxed);
+        assert_eq!(
+            site.active_blend(),
+            Blend {
+                prev: 0,
+                next: -1,
+                interp: 0.0,
+                over: Some((18, 0.6)),
+            }
+        );
+        force.store(17, Ordering::Relaxed);
+        over.store(17, Ordering::Relaxed);
+        // Override takes precedence over force and overtime.
         override_type.store(18, Ordering::Relaxed);
         assert_eq!(
             site.active_blend(),
@@ -1081,6 +1221,7 @@ mod tests {
                 prev: 18,
                 next: -1,
                 interp: 0.0,
+                over: None,
             }
         );
         // End-to-end: forced regional wet type gets patched and drives FX override.
@@ -1089,7 +1230,7 @@ mod tests {
         let mut state = State::default();
         state.update(Some(types), Some(site.active_blend()), &world.fx);
         assert_eq!(types.preset(18), types.preset(8));
-        assert_eq!(world.intensity(), 0.75);
+        assert_eq!(world.intensity(), rain_curve().apply(0.75));
 
         // Mission flag and cutscene atmosphere manager DO yield ownership.
         mission.store(1, Ordering::Relaxed);
@@ -1119,7 +1260,7 @@ mod tests {
         // Acquire two owned patches simultaneously: index 17 and index 18.
         state.update(
             Some(types),
-            Some(Blend { prev: 17, next: 18, interp: 0.5 }),
+            Some(Blend { prev: 17, next: 18, interp: 0.5, over: None }),
             &world.fx,
         );
         assert_eq!(types.preset(17), types.preset(8));
@@ -1131,7 +1272,7 @@ mod tests {
         let shrunk = Types { count: 18, ..types };
         state.update(
             Some(shrunk),
-            Some(Blend { prev: 17, next: -1, interp: 0.0 }),
+            Some(Blend { prev: 17, next: -1, interp: 0.0, over: None }),
             &world.fx,
         );
         assert_eq!(types.preset(17), orig_17);
@@ -1141,7 +1282,7 @@ mod tests {
         // Once count recovers and weather clears, index 18 is restored too.
         state.update(
             Some(types),
-            Some(Blend { prev: 0, next: -1, interp: 0.0 }),
+            Some(Blend { prev: 0, next: -1, interp: 0.0, over: None }),
             &world.fx,
         );
         assert_eq!(types.preset(17), orig_17);
@@ -1179,6 +1320,9 @@ mod tests {
                 atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,
                 force_type_idx: RAIN_FX_OVERRIDE + 16,
                 override_type_idx: RAIN_FX_OVERRIDE + 20,
+                over_type_idx: RAIN_FX_OVERRIDE + 24,
+                over_dur_ms: RAIN_FX_OVERRIDE + 28,
+                over_rem_ms: RAIN_FX_OVERRIDE + 32,
                 ..supported(IMAGE).unwrap().globals
             },
             default_on: true,
@@ -1189,6 +1333,7 @@ mod tests {
         field(WEATHER_TYPE_COUNT).store(19, Ordering::Relaxed);
         field(site.globals.force_type_idx).store(u32::MAX, Ordering::Relaxed);
         field(site.globals.override_type_idx).store(u32::MAX, Ordering::Relaxed);
+        field(site.globals.over_type_idx).store(u32::MAX, Ordering::Relaxed);
         field(RAIN_FX_OVERRIDE).store((-1.0f32).to_bits(), Ordering::Relaxed);
         let mut run = |table: usize, manager: usize, prev: u32, next: u32, interp: f32, expected: f32| {
             field(PREV_TYPE_IDX).store(prev, Ordering::Relaxed);
@@ -1203,23 +1348,26 @@ mod tests {
             assert_eq!(field(RAIN_FX_OVERRIDE).load(Ordering::Relaxed), expected.to_bits());
             REGION_PROBES.get()
         };
-        assert!(run(table, mgr, 17, 18, 0.5, 0.75) > 0);
+        let r75 = rain_curve().apply(0.75);
+        let r375 = rain_curve().apply(0.375);
+        let r5625 = rain_curve().apply(0.5625);
+        assert!(run(table, mgr, 17, 18, 0.5, r75) > 0);
         for _ in 0..32 {
-            assert_eq!(run(table, mgr, 17, 18, 0.25, 0.75), 0);
-            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.375), 0);
+            assert_eq!(run(table, mgr, 17, 18, 0.25, r75), 0);
+            assert_eq!(run(table, mgr, 18, 0, 0.5, r375), 0);
             assert_eq!(run(table, mgr, 0, u32::MAX, 0.0, -1.0), 0);
-            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.5625), 0);
+            assert_eq!(run(table, mgr, 0, 17, 0.75, r5625), 0);
         }
         // Changing either root independently must invalidate even when the
         // new address lies inside an already cached region.
         for (table, manager) in [(other_table, mgr), (other_table, other_mgr), (other_table, 0), (other_table, mgr)] {
-            assert!(run(table, manager, 17, 18, 0.5, 0.75) > 0);
-            assert_eq!(run(table, manager, 17, 18, 0.5, 0.75), 0);
+            assert!(run(table, manager, 17, 18, 0.5, r75) > 0);
+            assert_eq!(run(table, manager, 17, 18, 0.5, r75), 0);
         }
         assert!(run(0, mgr, 17, 18, 0.5, -1.0) > 0);
         assert_eq!(run(0, 0, 17, 18, 0.5, -1.0), 0);
-        assert!(run(other_table, mgr, 17, 18, 0.5, 0.75) > 0);
-        assert_eq!(run(other_table, mgr, 17, 18, 0.5, 0.75), 0);
+        assert!(run(other_table, mgr, 17, 18, 0.5, r75) > 0);
+        assert_eq!(run(other_table, mgr, 17, 18, 0.5, r75), 0);
 
         // Keep both roots warm while ownership changes and patches are restored.
         let tick = |state: &mut State, enabled| {
@@ -1233,7 +1381,7 @@ mod tests {
             owner.store(1, Ordering::Relaxed);
             for _ in 0..8 {
                 tick(&mut state, true);
-                assert_eq!(state.patches, [None; 2]);
+                assert_eq!(state.patches, [None; 3]);
                 assert!(state.fx.is_none());
             }
             owner.store(0, Ordering::Relaxed);
@@ -1250,7 +1398,7 @@ mod tests {
         }
         field(WEATHER_TYPE_COUNT).store(19, Ordering::Relaxed);
         tick(&mut state, false);
-        assert_eq!(state.patches, [None; 2]);
+        assert_eq!(state.patches, [None; 3]);
     }
 
     #[test]
@@ -1279,5 +1427,93 @@ mod tests {
         cache.clear();
         assert!(cache.check(types.table, 8, true));
         assert_eq!(REGION_PROBES.get(), before_clear + 1);
+    }
+
+    #[test]
+    fn rain_curve_lifts_light_rain_smoothly_and_honors_overrides() {
+        let default = RainCurve::parse(None);
+        assert_eq!(default, RainCurve::Sqrt(1.0));
+        assert_eq!(default.apply(0.0), 0.0);
+        assert_eq!(default.apply(-0.5), 0.0);
+        assert_eq!(default.apply(f32::NAN), 0.0);
+        assert_eq!(default.apply(1.0), 1.0);
+        assert_eq!(default.apply(1.5), 1.0);
+        // Light drizzle/sun-shower blend (~0.356) lifts cleanly to ~0.597 for visible streaks.
+        let light = default.apply(0.35588875);
+        assert!(light > 0.59 && light < 0.60, "light={light}");
+        assert!(default.apply(0.25) < light && light < default.apply(0.75));
+
+        assert_eq!(RainCurve::parse(Some("linear")), RainCurve::Linear);
+        assert_eq!(RainCurve::parse(Some(" RAW ")), RainCurve::Linear);
+        assert_eq!(RainCurve::Linear.apply(0.375), 0.375);
+
+        assert_eq!(RainCurve::parse(Some("1.5")), RainCurve::Sqrt(1.5));
+        assert_eq!(RainCurve::parse(Some("9.0")), RainCurve::Sqrt(2.0));
+        assert_eq!(RainCurve::parse(Some("0.1")), RainCurve::Sqrt(0.25));
+        assert_eq!(RainCurve::parse(Some("bad")), RainCurve::Sqrt(1.0));
+        assert_eq!(RainCurve::Sqrt(1.5).apply(0.5), 1.0);
+    }
+
+    #[test]
+    fn overtime_interp_matches_completion_progress() {
+        assert_eq!(overtime_interp(10_000.0, 10_000.0), 0.0);
+        assert_eq!(overtime_interp(10_000.0, 5_000.0), 0.5);
+        assert_eq!(overtime_interp(10_000.0, 0.0), 1.0);
+        assert_eq!(overtime_interp(10_000.0, -50.0), 1.0);
+        assert_eq!(overtime_interp(0.0, 500.0), 1.0);
+        assert_eq!(overtime_interp(f32::NAN, 500.0), 1.0);
+    }
+
+    #[test]
+    fn overtime_from_mid_dynamic_blend_preserves_rain_continuity_and_restores_all_patches() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        // Dynamic weather is 75% into dry(0) -> wet(17, 0.75) => base rain 0.5625.
+        // Entering overtime toward wet(18, 0.75) at progress 0.0 must keep 0.5625
+        // (no drop-out to dry prev=0), then crossfade cleanly to 0.75.
+        state.update(
+            Some(types),
+            Some(Blend {
+                prev: 0,
+                next: 17,
+                interp: 0.75,
+                over: Some((18, 0.0)),
+            }),
+            &world.fx,
+        );
+        assert_eq!(world.intensity(), rain_curve().apply(0.5625));
+        assert_eq!(types.preset(17), types.preset(8));
+        assert_eq!(types.preset(18), types.preset(8));
+
+        // Mid-transition toward dry(0) smoothly fades half of 0.5625 -> 0.28125.
+        state.update(
+            Some(types),
+            Some(Blend {
+                prev: 0,
+                next: 17,
+                interp: 0.75,
+                over: Some((0, 0.5)),
+            }),
+            &world.fx,
+        );
+        assert_eq!(world.intensity(), rain_curve().apply(0.28125));
+        assert_eq!(types.preset(17), types.preset(8));
+        assert_eq!(types.preset(18), Some(world.dry.as_ptr() as usize));
+
+        // Reaching dry overtime completion releases rain and restores every patch.
+        state.update(
+            Some(types),
+            Some(Blend {
+                prev: 0,
+                next: 17,
+                interp: 0.75,
+                over: Some((0, 1.0)),
+            }),
+            &world.fx,
+        );
+        assert_eq!(world.intensity(), -1.0);
+        assert_eq!(types.preset(17), Some(world.dry.as_ptr() as usize));
+        assert_eq!(types.preset(18), Some(world.dry.as_ptr() as usize));
     }
 }
