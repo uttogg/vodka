@@ -1175,6 +1175,104 @@ struct Layouts {
     each: Vec<u32>,
 }
 
+impl Layouts {
+    fn state(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        let [mips, slices, planes] = shape;
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        if self.each.is_empty() {
+            if self.all == layout {
+                return;
+            }
+            self.each = vec![self.all; (mips * slices * planes) as usize];
+        }
+        if sub[1] == 0 {
+            if let Some(l) = self.each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            // MAX counts extend to the edge, even at a nonzero start
+            // (MrEikka, jaxe 7f9a303 via ByBogdy).
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        self.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layouts;
+    use crate::barriers::{WHOLE, subresource_in_range};
+
+    #[test]
+    fn stated_ranges_match_barrier_membership_even_when_ends_overflow() {
+        const M: u32 = u32::MAX;
+        let shape = [4, 3, 2];
+        for sub in [
+            [2, M, 1, M, 1, M],
+            [2, M, 0, 1, 0, 1],
+            [0, 1, 1, M, 0, 1],
+            [0, 1, 0, 1, 1, M],
+            [3, M - 1, 2, M - 1, 0, 2],
+            [M, 2, 0, 3, 0, 2],
+            [0, 4, M, 2, 0, 2],
+            [0, 4, 0, 3, M, 2],
+            [0, 4, 0, 0, 0, 2],
+            [0, 4, 0, 3, 0, 0],
+            [23, 0, M, M, M, M],
+            [24, 0, 0, 0, 0, 0],
+            [0, M, 0, M, 0, M],
+            WHOLE,
+        ] {
+            let mut layouts = Layouts {
+                all: 3,
+                each: Vec::new(),
+            };
+            layouts.state(shape, sub, 7);
+            for i in 0..24 {
+                let changed = layouts.each.get(i as usize).copied().unwrap_or(layouts.all) == 7;
+                assert_eq!(
+                    changed,
+                    subresource_in_range(shape, sub, i),
+                    "{sub:?} at {i}"
+                );
+                if sub == [2, M, 1, M, 1, M] {
+                    assert_eq!(changed, [18, 19, 22, 23].contains(&i));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_and_whole_updates_return_to_a_single_layout() {
+        let mut layouts = Layouts {
+            all: 0,
+            each: Vec::new(),
+        };
+        let shape = [4, 3, 2];
+        layouts.state(shape, [7, 0, 0, 0, 0, 0], 1);
+        assert_eq!(layouts.each[7], 1);
+        layouts.state(shape, WHOLE, 2);
+        assert!(layouts.each.is_empty());
+        assert_eq!(layouts.all, 2);
+        layouts.state(shape, [0, 4, 0, 3, 0, 2], 3);
+        assert!(layouts.each.is_empty());
+        assert_eq!(layouts.all, 3);
+    }
+}
+
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
@@ -1940,36 +2038,8 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        layouts.state(self.shape, sub, layout);
     }
 
     /// The layout of flattened subresource `subresource` after the lists

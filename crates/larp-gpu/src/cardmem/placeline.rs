@@ -104,6 +104,30 @@ fn prune_spills_in<T>(spills: &mut Vec<Weak<T>>, eligible: impl Fn(&T) -> bool) 
     spills.retain(|weak| weak.upgrade().is_some_and(|copy| eligible(&copy)));
 }
 
+pub(super) static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Calm {
+    last: u64,
+    streak: u64,
+}
+
+impl Calm {
+    fn room(&mut self, frame: u64, until: u64, pressure: u32, room: u64) -> u64 {
+        if frame < until || pressure != 0 || room == 0 {
+            self.streak = 0;
+        } else if self.last != frame {
+            self.streak = if self.last.checked_add(1) == Some(frame) && self.last >= until {
+                self.streak.saturating_add(1)
+            } else {
+                1
+            };
+        }
+        self.last = frame;
+        if self.streak >= 60 { room } else { 0 }
+    }
+}
+
 /// Called under the submission lock before planning any new flight.
 pub(crate) fn mover() {
     if !enabled() {
@@ -115,6 +139,16 @@ pub(crate) fn mover() {
         return;
     }
 
+    // Sample even without candidates, once per frame, before any over-target
+    // early return so `Calm::streak` resets immediately under pressure or
+    // cooldown. Still prune expired spills during pressure and cooldown so
+    // their weak references drain.
+    static CALM: Mutex<Calm> = Mutex::new(Calm { last: 0, streak: 0 });
+    let until = COOLDOWN_UNTIL.load(Relaxed);
+    let available = if frame < until { 0 } else { super::placement_room() };
+    let headroom = CALM.lock().unwrap_or_else(|e| e.into_inner())
+        .room(frame, until, super::pressure_level(), available);
+
     // Past the target, cold card copies give VRAM back instead of promoting
     // more into it: pace demotion + spill pruning to `DEMOTE_INTERVAL_FRAMES`
     // and bound each pass via `demote_policy` + soft `DEMOTE_DEADLINE` so
@@ -122,6 +156,7 @@ pub(crate) fn mover() {
     // (individual synchronous WDDM calls remain non-preemptible).
     // (Adapted from skuza-oss/vodka #975.)
     if let Some(f) = super::figures()
+        && f.budget != 0
         && f.used > f.target()
     {
         static LAST_DEMOTE: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -142,6 +177,7 @@ pub(crate) fn mover() {
             DEMOTE_DEADLINE,
         );
         if demoted != 0 {
+            super::note_demotion(frame);
             tracing::debug!(
                 frame,
                 mib = (demoted as f64) / ((1 << 20) as f64),
@@ -150,7 +186,6 @@ pub(crate) fn mover() {
         }
         return;
     }
-
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
@@ -171,7 +206,6 @@ pub(crate) fn mover() {
         return;
     }
 
-    let headroom = super::placement_room();
     let mut room = headroom.min(PER_FRAME);
     let mut moved = 0;
     for copy in candidates {
@@ -430,6 +464,32 @@ pub(super) mod pressure_log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotion_requires_cooldown_then_consecutive_calm_frames() {
+        let mut calm = Calm::default();
+        for frame in 1..60 {
+            assert_eq!(calm.room(frame, 0, 0, 50), 0);
+            assert_eq!(calm.room(frame, 0, 0, 50), 0);
+        }
+        assert_eq!(calm.room(60, 0, 0, 50), 50);
+        for frame in 61..661 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        for frame in 661..720 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        assert_eq!(calm.room(720, 661, 0, 50), 50);
+        assert_eq!(calm.room(721, 661, 1, 50), 0);
+        assert_eq!(calm.room(722, 661, 0, 50), 0);
+        assert_eq!(calm.room(723, 661, 0, 0), 0);
+        assert_eq!(calm.streak, 0);
+        for frame in 724..783 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        assert_eq!(calm.room(784, 661, 0, 50), 0);
+        assert_eq!(calm.streak, 1);
+    }
 
     #[test]
     fn only_recent_read_only_bindings_are_candidates() {

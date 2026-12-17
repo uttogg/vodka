@@ -138,6 +138,8 @@ mod stall;
 pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
+mod vendor;
+pub use vendor::{TranslationFixture, TranslationProfile, stand_in_for};
 mod vmcalls;
 mod watch;
 pub mod wcheap;

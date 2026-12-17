@@ -100,6 +100,8 @@ struct Member {
     /// member).
     object: usize,
     placement: u64,
+    /// Identity of the layout that assigned this object a place.
+    layout: Option<u64>,
     /// The end of its title memory.
     end: usize,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
@@ -107,6 +109,12 @@ struct Member {
     /// (`crate::formatviews::casts_for`).
     desc: D3D12_RESOURCE_DESC,
     casts: Box<[u32]>,
+}
+
+impl Member {
+    fn fits(&self, placement: u64, end: usize) -> bool {
+        self.placement == placement && self.end <= end
+    }
 }
 
 /// Where a member's host copy lies.
@@ -128,15 +136,15 @@ pub(crate) enum Where {
 
 /// A reservation's layout.
 struct Layout {
+    id: u64,
     range: (usize, usize),
-    /// Which placement of the pool it is of
-    /// (`crate::regions::pool_placements`).
+    /// Placement alone cannot distinguish layouts replaced after a cut.
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
-    released: Vec<u64>,
+    released: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -144,6 +152,8 @@ struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
+    /// Displaced objects still awaiting Drop. No heap, view or resource holds.
+    late: HashMap<(usize, usize), u64>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
@@ -158,7 +168,73 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keys from superseded placements only. As in slotfree, allow three submit
+fn let_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
+}
+
+impl State {
+    fn add_member(&mut self, address: usize, member: Member, track: bool) {
+        if let Some(old) = self.members.insert(address, member)
+            && track && let Some(id) = old.layout
+        {
+            self.late.insert((old.object, address), id);
+        }
+    }
+
+    /// Record the exact owner of each place at publication. A buffer can
+    /// already have a shadow by the time its first descriptor is made.
+    fn publish(&mut self, layout: Layout) {
+        for address in layout.places.keys() {
+            let member = self.members.get_mut(address).expect("laid out under STATE");
+            debug_assert!(member.layout.is_none());
+            member.layout = Some(layout.id);
+        }
+        self.layouts.push(layout);
+    }
+
+    fn remove_member(&mut self, object: usize, address: usize) -> Option<u64> {
+        if let Some(id) = self.late.remove(&(object, address)) {
+            return Some(id);
+        }
+        self.members.get(&address).filter(|m| m.object == object)?;
+        self.members.remove(&address)?.layout
+    }
+
+    fn release_views(&mut self, id: u64, keys: Vec<u64>, frame: u64) {
+        if let Some(layout) = self.layouts.iter_mut().find(|l| l.id == id) {
+            layout.released.extend(keys);
+        } else {
+            // Eviction can race the unlocked view lookup, even after a drain.
+            self.reset.enqueue(keys, frame);
+        }
+    }
+
+    fn prune(
+        &mut self, placement: u64, ranges: &[(usize, usize)], frame: u64, track: bool, retired: &mut Vec<Layout>,
+    ) {
+        self.refused.retain(|r| r.2 == placement && ranges.contains(&(r.0, r.1)));
+        for i in (0..self.layouts.len()).rev() {
+            let layout = &self.layouts[i];
+            if layout.placement == placement && ranges.contains(&layout.range) {
+                continue;
+            }
+            let mut layout = self.layouts.swap_remove(i);
+            for &address in layout.places.keys() {
+                if self.members.get(&address).is_some_and(|m| m.layout == Some(layout.id)) {
+                    let old = self.members.remove(&address).unwrap();
+                    if track {
+                        self.late.insert((old.object, address), layout.id);
+                    }
+                }
+            }
+            self.reset.enqueue(layout.released.drain(), frame);
+            retired.push(layout);
+        }
+    }
+}
+
+/// Keys from retired layouts only. As in slotfree, allow three submit
 /// frames for lists recorded before a reset to reach the queues. The host
 /// must still drain those queues before changing any shader-visible slot.
 #[derive(Default)]
@@ -168,10 +244,12 @@ struct ResetViews {
 }
 
 impl ResetViews {
-    fn add(&mut self, layout: &mut Layout, placement: u64, frame: u64) {
-        if layout.placement < placement && !layout.released.is_empty() {
-            self.keys.extend(layout.released.drain(..));
-            // Rapid successive resets share a pass after the last one's grace period.
+    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
+        let mut keys = keys.into_iter();
+        if let Some(first) = keys.next() {
+            self.keys.insert(first);
+            self.keys.extend(keys);
+            // Even a duplicate arrival needs its full recording grace period.
             self.after = self.after.max(frame.saturating_add(3));
         }
     }
@@ -201,6 +279,33 @@ pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     Some(keys)
 }
 
+/// Called only after releasing every heap's slot locks.
+pub(crate) fn retry_views(keys: HashSet<u64>) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.reset.enqueue(keys, crate::frame::current());
+    RESET_AFTER.store(s.reset.after, Release);
+}
+
+/// Also run without another placement request. A bare free is invisible to
+/// regions, so only observed cuts and new placements can retire layouts.
+pub(crate) fn trim_layouts() {
+    let mut retired = Vec::new();
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    if s.layouts.is_empty() && s.refused.is_empty() {
+        return;
+    }
+    let (placement, ranges) = crate::regions::pool_snapshot();
+    s.prune(placement, &ranges, crate::frame::current(), let_go(), &mut retired);
+    RESET_AFTER.store(s.reset.after, Release);
+    drop(g);
+    drop(retired);
+}
+
 // Since the start.
 const LAID_OUT: usize = 0;
 const PLACED_TEXTURES: usize = 1;
@@ -228,34 +333,24 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
-    if crate::regions::pool_range_of(address).is_none() {
+    let Some((placement, range)) = crate::regions::pool_at(address) else { return };
+    let mut g = state();
+    if end > range.1 || crate::regions::pool_at(address) != Some((placement, range)) {
         return;
     }
-    let placement = crate::regions::pool_placements();
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, placement, end, desc, casts });
+    let member = Member { object, placement, layout: None, end, desc, casts };
+    g.get_or_insert_with(State::default).add_member(address, member, let_go());
 }
 
-/// `object` at `address` ended.
+/// Resource::drop calls us before descriptor::forget invalidates the views.
 pub(crate) fn gone(object: usize, address: usize) {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let Some(member) = s.members.get(&address).filter(|m| m.object == object) else { return };
-    let placement = member.placement;
-    s.members.remove(&address);
-    let matches = |l: &Layout| l.placement == placement && l.places.contains_key(&address);
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !s.layouts.iter().any(matches) || !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO")) {
-        return;
-    }
-    // Resource::drop calls us just before descriptor::forget invalidates
-    // the object's views. Never take the view table lock under STATE.
-    drop(g);
+    let id = state().as_mut().and_then(|s| s.remove_member(object, address));
+    let Some(id) = id.filter(|_| let_go()) else { return };
+    // Never take the view table lock under STATE.
     let keys = crate::descriptor::pool_view_keys(object);
-    if !keys.is_empty()
-        && let Some(s) = state().as_mut()
-        && let Some(layout) = s.layouts.iter_mut().find(|l| matches(l))
-    {
-        layout.released.extend(keys);
+    if !keys.is_empty() && let Some(s) = state().as_mut() {
+        s.release_views(id, keys, crate::frame::current());
+        RESET_AFTER.store(s.reset.after, Release);
     }
 }
 
@@ -327,30 +422,53 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
-    let range = crate::regions::pool_range_of(address)?;
+    let (placement, range) = crate::regions::pool_at(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
+    // Declared before the guard so every early return releases heaps outside STATE.
+    let mut retired = Vec::new();
     let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
-        let live = crate::regions::pool_ranges();
-        let frame = crate::frame::current();
-        s.layouts.retain_mut(|l| {
-            s.reset.add(l, placement, frame);
-            l.placement == placement && live.contains(&l.range)
-        });
+    let object = g.as_ref()?.members.get(&address)?.object;
+    let s = loop {
+        let s = g.as_mut()?;
+        let member = s.members.get(&address)?;
+        if member.object != object || !member.fits(placement, range.1)
+            || crate::regions::pool_at(address) != Some((placement, range))
+        {
+            return None;
+        }
+        if !same(&member.desc, desc) {
+            COUNT[UNLIKE].fetch_add(1, Relaxed);
+            return None;
+        }
+        if s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            break s;
+        }
+        let (now, live) = crate::regions::pool_snapshot();
+        if now != placement || !live.contains(&range) {
+            return None;
+        }
+        s.prune(placement, &live, crate::frame::current(), let_go(), &mut retired);
         RESET_AFTER.store(s.reset.after, Release);
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        if !retired.is_empty() {
+            // Release the old heaps before budgeting a new layout. Recheck
+            // the reservation and owner after dropping and retaking STATE.
+            drop(g);
+            retired.clear();
+            g = state();
+            continue;
+        }
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
+        let result = lay_out(&s.members, range, placement);
+        if crate::regions::pool_at(address) != Some((placement, range)) {
+            retired.extend(result);
+            return None;
+        }
+        match result {
+            Ok(layout) => s.publish(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -361,7 +479,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
                 return None;
             }
         }
-    }
+        break s;
+    };
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
@@ -371,6 +490,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
+    let member = s.members.get_mut(&address)?;
+    if member.layout.is_some_and(|id| id != layout.id) {
+        return None;
+    }
+    member.layout = Some(layout.id);
     let heap = layout.heaps[place.heap].clone();
     Some(match &place.tiles {
         Some(tiles) => Where::Tiled(heap, tiles.clone()),
@@ -636,7 +760,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let policy = AliasPolicy::current();
     match try_layout(members, range, placement, policy) {
         Err(Why::NoHeap) if policy.automatic
-            && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
+            && members.range(range.0..range.1)
+                .any(|(_, m)| m.fits(placement, range.1) && policy.own.contains(&m.desc.Format.0)) =>
         {
             // Retry before publishing any places. Never fall straight to
             // a committed allocation for *every* member on an 8 GiB card.
@@ -685,14 +810,15 @@ fn try_layout(
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    let tiled = alias_tiled(crate::vendor::policy().tiled_alias_allowed, one_heap, tier);
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if !m.fits(placement, range.1) {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {
@@ -977,7 +1103,9 @@ fn try_layout(
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places, released: Vec::new() })
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
+    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -1191,18 +1319,9 @@ pub(crate) fn report() {
     );
 }
 
-/// Whether the alias pool uses 64 KiB reserved/tiled resources (`#5693`) on
-/// supported GPUs (`LARP_ALIAS_TILED`: default on; `0` falls back to placed).
-fn alias_tiled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ALIAS_TILED")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        if !on {
-            tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
-        }
-        on
-    })
+/// Even an explicit opt-in needs a mixed heap and Tier 2 tiled resources.
+fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
+    allowed && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0
 }
 
 /// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
@@ -1332,6 +1451,16 @@ mod alias_policy_tests {
     }
 
     #[test]
+    fn tiled_opt_in_never_bypasses_hardware_requirements() {
+        let tier = D3D12_TILED_RESOURCES_TIER_2.0;
+        assert!(!alias_tiled(false, true, tier));
+        assert!(!alias_tiled(true, false, tier));
+        assert!(!alias_tiled(true, true, tier - 1));
+        assert!(alias_tiled(true, true, tier));
+        assert!(alias_tiled(true, true, D3D12_TILED_RESOURCES_TIER_3.0));
+    }
+
+    #[test]
     fn water_copy_is_disjoint_in_placed_and_tiled_layouts() {
         let policy = AliasPolicy::new(None, None, None);
         assert_eq!(policy.own, [26]);
@@ -1423,20 +1552,25 @@ mod alias_policy_tests {
 mod reset_tests {
     use super::*;
 
-    fn layout(placement: u64, key: u64) -> Layout {
+    fn layout(id: u64, placement: u64) -> Layout {
+        let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
-            range: (0, PAGE),
-            placement,
-            heaps: Vec::new(),
-            places: HashMap::new(),
-            released: vec![key],
+            id, placement, range: (0, PAGE), heaps: Vec::new(),
+            places: HashMap::from([(0, place)]), released: HashSet::new(),
+        }
+    }
+
+    fn member_of(object: usize, id: u64) -> Member {
+        Member {
+            object, placement: 1, layout: Some(id), end: PAGE,
+            desc: buffer_desc(PAGE as u64), casts: Box::default(),
         }
     }
 
     #[test]
     fn reset_views_require_both_recording_grace_and_completed_submissions() {
         let mut reset = ResetViews::default();
-        reset.add(&mut layout(1, 42), 2, 10);
+        reset.enqueue([42], 10);
         assert!(reset.take(12, (50, 50)).is_none());
         assert!(reset.take(13, (60, 59)).is_none());
         assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
@@ -1444,16 +1578,86 @@ mod reset_tests {
     }
 
     #[test]
-    fn reset_views_ignore_current_ranges_and_wait_for_the_latest_reset() {
+    fn rapid_resets_and_retries_extend_grace_even_for_duplicate_keys() {
         let mut reset = ResetViews::default();
-        let mut active = layout(2, 22);
-        reset.add(&mut active, 2, 10);
-        assert!(reset.keys.is_empty());
-        assert_eq!(active.released, [22]);
-        reset.add(&mut layout(1, 11), 2, 10);
-        reset.add(&mut active, 3, 12);
+        let next = (1 << 32) | 11;
+        reset.enqueue([11, next], 10);
+        reset.enqueue([11, 11], 12);
+        reset.enqueue([next], 11);
         assert!(reset.take(14, (60, 60)).is_none());
-        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
+        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, next])));
+        reset.enqueue([11], u64::MAX - 1);
+        assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
+        assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+    }
+
+    #[test]
+    fn a_cut_retires_without_another_placement_and_late_drop_starts_new_grace() {
+        let mut s = State::default();
+        let mut retired = Vec::new();
+        let mut member = member_of(17, 7);
+        member.layout = None;
+        assert!(!member.fits(2, PAGE));
+        assert!(!member.fits(1, PAGE - 1));
+        s.add_member(0, member, true);
+        s.publish(layout(7, 1));
+        assert_eq!(s.members[&0].layout, Some(7));
+        s.release_views(7, vec![42, 42], 9);
+        s.prune(1, &[(0, PAGE)], 10, true, &mut retired);
+        assert!(retired.is_empty() && s.reset.keys.is_empty());
+        s.prune(1, &[(0, PAGE - 1)], 11, true, &mut retired);
+        assert_eq!(retired.len(), 1);
+        assert!(s.layouts.is_empty());
+        assert_eq!(s.reset.take(14, (30, 30)), Some(HashSet::from([42])));
+        let id = s.remove_member(17, 0).unwrap();
+        assert!(s.remove_member(17, 0).is_none());
+        s.release_views(id, vec![43], 15);
+        assert!(s.reset.take(17, (35, 35)).is_none());
+        assert_eq!(s.reset.take(18, (35, 35)), Some(HashSet::from([43])));
+    }
+
+    #[test]
+    fn replacement_and_eviction_during_lookup_cannot_capture_the_new_layout() {
+        let mut s = State::default();
+        s.layouts.push(layout(1, 1));
+        s.add_member(0, member_of(10, 1), true);
+        s.add_member(0, member_of(11, 1), true);
+        let id = s.remove_member(10, 0).unwrap();
+        assert_eq!(s.members[&0].object, 11);
+        // STATE is unlocked for descriptor lookup. Even the address and
+        // placement of a newly published layout can match the old ones.
+        s.prune(1, &[], 7, true, &mut Vec::new());
+        s.layouts.push(layout(2, 1));
+        s.add_member(0, member_of(12, 2), true);
+        s.release_views(id, vec![100], 8);
+        assert_eq!(s.remove_member(11, 0), Some(1));
+        assert!(s.remove_member(11, 0).is_none());
+        assert_eq!(s.remove_member(12, 0), Some(2));
+        s.release_views(2, vec![200], 9);
+        assert_eq!(s.layouts[0].released, HashSet::from([200]));
+        assert_eq!(s.reset.keys, HashSet::from([100]));
+        assert!(s.late.is_empty());
+    }
+
+    #[test]
+    fn tracking_is_bounded_by_outstanding_objects_and_optional() {
+        for track in [false, true] {
+            let mut s = State::default();
+            for i in 1..=128 {
+                s.layouts.push(layout(i, 1));
+                s.add_member(0, member_of(1, i), track);
+                s.add_member(0, member_of(2, i), track);
+                s.prune(2, &[(0, PAGE)], i, track, &mut Vec::new());
+                assert_eq!(s.late.len(), if track { 2 } else { 0 });
+                for object in [1, 2] {
+                    assert_eq!(s.remove_member(object, 0), track.then_some(i));
+                }
+                assert!(s.members.is_empty() && s.late.is_empty());
+            }
+            s.add_member(0, member_of(3, 1), track);
+            s.remove_member(3, 0);
+            assert!(s.members.is_empty());
+        }
     }
 }
 

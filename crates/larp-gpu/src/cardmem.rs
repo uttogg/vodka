@@ -145,8 +145,9 @@ impl Figures {
     /// whole within the margin. Past the budget, allow both near-band
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals -
     /// graduated on a tight-budget card ([`over_budget_policy`]), where mild
-    /// overruns hold [`CARD_OVER_MOST`] (#2766) while deep physical-VRAM
-    /// overruns (`> 512 MiB` / `> 1024 MiB` past budget) step to level 3 / 4.
+    /// overruns hold [`CARD_OVER_MOST`] (#2766) while deeper physical-VRAM
+    /// overruns step to level 3 / 4 (`+256 / +640 MiB` on `< 6.5 GiB`
+    /// 6 GB-class budgets; `+512 / +1024 MiB` on larger tight budgets).
     fn pressure_floor(&self) -> u32 {
         self.pressure_floor_with(over_budget_policy(self.budget))
     }
@@ -158,9 +159,10 @@ impl Figures {
                 OverBudgetPolicy::Capped => CARD_OVER_MOST,
                 OverBudgetPolicy::Graduated => {
                     let excess = self.used.saturating_sub(self.budget);
-                    if excess > SEVERE_OVER_L4 {
+                    let (l3, l4) = severe_over_thresholds(self.budget);
+                    if excess > l4 {
                         MOST_PRESSURE
-                    } else if excess > SEVERE_OVER_L3 {
+                    } else if excess > l3 {
                         3
                     } else {
                         CARD_OVER_MOST
@@ -220,20 +222,23 @@ const RESERVE_TIGHT: u64 = 128 << 20;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the published texture and copy heap bytes then.
+#[derive(Clone, Copy, Default)]
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    slabs: u64,
     placed: u64,
-    /// Card-side slab bytes whose `CreateHeap` is still in flight (not yet
-    /// reflected in DXGI `figures.used`). Survives `refresh_look` until the
-    /// reservation commits or rolls back.
+    /// Standalone card-side copy bytes (`crate::shadow::uploaded_copy`) whose
+    /// `CreateCommittedResource` is still in flight (not yet reflected in DXGI
+    /// `figures.used`). Survives `refresh_look` until commit or rollback.
     slabs_pending: u64,
-    /// Card-side slab bytes whose `CreateHeap` completed within the active
-    /// `LOOK` sample (cleared when `refresh_look` reads fresh DXGI figures).
+    /// Standalone card-side copy bytes committed within the active `LOOK`
+    /// sample (cleared when `refresh_look` reads fresh DXGI figures).
     slabs_committed: u64,
+    over_since: Option<u64>,
 }
 
 impl Look {
@@ -241,6 +246,7 @@ impl Look {
         self.slabs_pending.saturating_add(self.slabs_committed)
     }
 
+    #[cfg(test)]
     fn reset_sample(&mut self, figures: Option<Figures>, heaps: u64) {
         self.figures = figures;
         self.heaps = heaps;
@@ -254,18 +260,20 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     at: None,
     figures: None,
     heaps: 0,
+    slabs: 0,
     placed: 0,
     slabs_pending: 0,
     slabs_committed: 0,
+    over_since: None,
 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them, plus copies and card-side slabs admitted since. Ask
-/// the system on the first call of a frame and after [`HELD`] where none begins.
-fn look() -> (Option<Figures>, u64, u64) {
+/// look that gave them, plus copies admitted since. Ask the system on the
+/// first call of a frame and after [`HELD`] where none begins.
+fn look() -> Look {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
-    (l.figures, l.heaps, l.placed.saturating_add(l.slab_bytes()))
+    *l
 }
 
 fn refresh_look(l: &mut Look) {
@@ -273,10 +281,14 @@ fn refresh_look(l: &mut Look) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
-    let figures = fresh_figures();
-    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    l.reset_sample(figures, heaps);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    // Only published slabs may be absorbed by this sample. Reservations
+    // still in CreateHeap remain charged across a frame boundary.
+    l.slabs = crate::ownedslab::stats().1;
+    l.record(frame, fresh_figures());
+    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.placed = 0;
+    l.slabs_committed = 0;
+    l.at = Some(Instant::now());
     add(LOOKS, 1);
     if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
@@ -301,7 +313,7 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look().figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -451,23 +463,39 @@ enum OverBudgetPolicy {
 /// Over-budget excess thresholds for [`OverBudgetPolicy::Graduated`].
 const SEVERE_OVER_L3: u64 = 512 << 20;
 const SEVERE_OVER_L4: u64 = 1024 << 20;
+/// Earlier graduated over-budget thresholds on 6 GB-class budgets (`< 6.5 GiB`
+/// DXGI budget, e.g. RTX 3060 6 GB with ~5226 MiB DXGI budget / 5994 MiB
+/// physical VRAM): step to level 3 past `+256 MiB` and level 4 past `+640 MiB`
+/// before physical VRAM saturates into WDDM paging.
+const SEVERE_OVER_L3_SMALL: u64 = 256 << 20;
+const SEVERE_OVER_L4_SMALL: u64 = 640 << 20;
+
+fn severe_over_thresholds(budget: u64) -> (u64, u64) {
+    if is_small_budget(budget) {
+        (SEVERE_OVER_L3_SMALL, SEVERE_OVER_L4_SMALL)
+    } else {
+        (SEVERE_OVER_L3, SEVERE_OVER_L4)
+    }
+}
 
 /// The over-budget pressure policy for the run (`LARP_NEAR_THIN_OVER_BUDGET`).
 /// Since v0.7.2 (#1905) crossing the hard budget may raise card-only pressure
 /// to [`MOST_PRESSURE`]; #2807 capped tight-budget cards (`< SHARE_UNDER`) at
 /// [`CARD_OVER_MOST`] so mild overruns keep the nearest band sharp (#2766).
 /// When unset on tight cards, [`OverBudgetPolicy::Graduated`] keeps level 2
-/// for mild overruns (`<= 512 MiB` past budget) while adding a graduated
-/// escape valve (level 3 at `> 512 MiB`, level 4 at `> 1024 MiB`) if VRAM
-/// overflows deeply into WDDM paging. `LARP_NEAR_THIN_OVER_BUDGET=1` requests
-/// [`OverBudgetPolicy::Uncapped`], `=0` strictly caps at level 2 anywhere;
-/// pool refusals still reach [`MOST_PRESSURE`] either way.
+/// for mild overruns while adding a graduated escape valve (level 3 / 4 past
+/// `+256 / +640 MiB` on `< 6.5 GiB` budgets or `+512 / +1024 MiB` on larger
+/// tight cards) if VRAM overflows deeply into WDDM paging.
+/// `LARP_NEAR_THIN_OVER_BUDGET=1` requests [`OverBudgetPolicy::Uncapped`],
+/// `=0` strictly caps at level 2 anywhere; pool refusals still reach
+/// [`MOST_PRESSURE`] either way.
 fn over_budget_policy(budget: u64) -> OverBudgetPolicy {
     static VALUE: std::sync::LazyLock<Option<String>> =
         std::sync::LazyLock::new(|| std::env::var("LARP_NEAR_THIN_OVER_BUDGET").ok());
     let policy = over_budget_policy_for(VALUE.as_deref(), budget < SHARE_UNDER);
     if policy != OverBudgetPolicy::Uncapped {
         static SAID: std::sync::Once = std::sync::Once::new();
+        let (l3, l4) = severe_over_thresholds(budget);
         SAID.call_once(|| match policy {
             OverBudgetPolicy::Capped => tracing::info!(
                 level = CARD_OVER_MOST,
@@ -476,10 +504,12 @@ fn over_budget_policy(budget: u64) -> OverBudgetPolicy {
             ),
             OverBudgetPolicy::Graduated => tracing::info!(
                 mild_level = CARD_OVER_MOST,
-                severe_l3_mb = SEVERE_OVER_L3 >> 20,
-                severe_l4_mb = SEVERE_OVER_L4 >> 20,
+                severe_l3_mb = l3 >> 20,
+                severe_l4_mb = l4 >> 20,
                 "streaming pressure: tight card holds level {CARD_OVER_MOST} for mild overruns and graduates \
-                 to 3/{MOST_PRESSURE} past +512/+1024 MiB over budget (LARP_NEAR_THIN_OVER_BUDGET overrides)"
+                 to 3/{MOST_PRESSURE} past +{}/+{} MiB over budget (LARP_NEAR_THIN_OVER_BUDGET overrides)",
+                l3 >> 20,
+                l4 >> 20
             ),
             OverBudgetPolicy::Uncapped => {}
         });
@@ -739,19 +769,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let (slab_live, slab_kept) = crate::ownedslab::stats();
+    let rt = crate::rt::memory();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
-    let [slab_live, slab_kept] = crate::ownedslab::card_counts();
     tracing::info!(
         pools = %pools,
-        // 64 KiB-aligned logical byte totals (excluding ownedslab heap slack).
-        copies_owned_mb = mb(crate::shadow::owned_copies()[1]),
-        copies_uploaded_card_mb = mb(crate::shadow::uploaded_card_bytes()),
-        copies_uploaded_total_mb = mb(crate::shadow::uploaded_copies()[1]),
-        copies_slab_live_mb = mb(slab_live),
-        copies_slab_kept_mb = mb(slab_kept),
         ram_mb,
         committed_mb,
         pc_ram_free_mb,
@@ -779,6 +804,28 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        // Logical copies overlap their physical heaps. Never add these gauges.
+        copies_owned_mb = mb(crate::shadow::owned_copies()[1] + crate::shadow::uploaded_copies()[1]),
+        copies_uploaded_card_mb = mb(crate::shadow::uploaded_card_bytes()),
+        copies_uploaded_total_mb = mb(crate::shadow::uploaded_copies()[1]),
+        copies_mapped_win_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
+        copies_slab_live_mb = mb(slab_live),
+        copies_slab_kept_mb = mb(slab_kept),
+        rt_slabs = mb(rt.slabs),
+        rt_leased = mb(rt.leased),
+        rt_slab_count = rt.slab_count,
+        rt_own_slabs = rt.own_slabs,
+        rt_title_in_slabs = mb(rt.title_in_slabs),
+        rt_positions_held = mb(rt.positions_held),
+        rt_positions_used = mb(rt.positions_used),
+        rt_blocks_held = mb(rt.blocks_held),
+        rt_transient = mb(rt.transient),
+        rt_live_tables = mb(rt.live_tables),
+        compact_unread = rt.compact_unread,
+        compacted = rt.compacted,
+        compacted_from_mb = mb(rt.compacted_from),
+        compacted_to_mb = mb(rt.compacted_to),
+        compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
     #[cfg(feature = "diagnostics")]
@@ -805,28 +852,37 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// heap growth, admitted copies and card-side copy slabs since the last look,
-/// stays within the target. With no figures, they may.
+/// Price both texture and DEFAULT copy heap growth since the DXGI sample.
+/// Published and in-flight slab capacity are counted once in `ownedslab::reserved()`,
+/// while standalone card copy reservations are tracked via `Look::slab_bytes()`.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), bytes)
+    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
 }
 
-/// [`may_grow`] given the look (figures, heaps' bytes at it, copies and slabs
-/// admitted since) and the heaps' bytes now.
-fn may_grow_after((figures, at_look, placed): (Option<Figures>, u64, u64), heaps: Option<u64>, bytes: u64) -> bool {
-    let Some(f) = figures else { return true };
-    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(at_look));
-    fits_growth(f.target(), f.used, placed, grown, bytes)
+fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
+    let Some(f) = l.figures else { return true };
+    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(l.heaps));
+    fits_growth(
+        f.target(),
+        f.used,
+        l.placed.saturating_add(l.slab_bytes()),
+        grown,
+        slabs.saturating_sub(l.slabs),
+        bytes,
+    )
 }
 
-fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, bytes: u64) -> bool {
-    u128::from(used) + u128::from(placed) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
+fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, bytes: u64) -> bool {
+    u128::from(used) + u128::from(placed) + u128::from(grown) + u128::from(slabs) + u128::from(bytes)
+        <= u128::from(target)
 }
 
-/// VRAM reservation for a new card-side heap (`crate::ownedslab`). Held in
-/// `Look::slabs_pending` across `CreateHeap` so concurrent sample refreshes
-/// cannot drop an in-flight allocation; [`Self::commit`] moves it to
+/// VRAM reservation for a standalone card-side copy buffer outside
+/// `crate::ownedslab` (e.g. `crate::shadow::uploaded_copy`'s
+/// `CreateCommittedResource` path; slab heaps themselves are accounted
+/// separately via `crate::ownedslab::reserved()` and must never double-charge
+/// here). Held in `Look::slabs_pending` across creation so concurrent sample
+/// refreshes cannot drop an in-flight allocation; [`Self::commit`] moves it to
 /// `Look::slabs_committed`, while dropping without committing rolls it back.
 pub(crate) struct SlabReservation {
     bytes: u64,
@@ -858,10 +914,11 @@ fn account_slab_in(l: &mut Look, bytes: u64) -> u64 {
     bytes
 }
 
-fn reserve_slab_in(l: &mut Look, texheap_now: u64, bytes: u64) -> Option<u64> {
+fn reserve_slab_in(l: &mut Look, texheap_now: u64, ownedslab_now: u64, bytes: u64) -> Option<u64> {
     if let Some(f) = l.figures {
         let grown = texheap_now.saturating_sub(l.heaps);
-        if !fits_growth(f.target(), f.used, l.placed.saturating_add(l.slab_bytes()), grown, bytes) {
+        let slabs = ownedslab_now.saturating_sub(l.slabs);
+        if !fits_growth(f.target(), f.used, l.placed.saturating_add(l.slab_bytes()), grown, slabs, bytes) {
             return None;
         }
     }
@@ -877,15 +934,16 @@ fn rollback_slab_in(l: &mut Look, bytes: u64) {
     l.slabs_pending = l.slabs_pending.saturating_sub(bytes);
 }
 
-/// Reserves `bytes` of VRAM headroom for a new card-side slab heap or
-/// standalone card buffer, preventing multiple allocations within or across
+/// Reserves `bytes` of VRAM headroom for a standalone card-side copy buffer
+/// outside `crate::ownedslab`, preventing multiple allocations within or across
 /// sample refreshes from bypassing `target()`. Call [`SlabReservation::commit`]
 /// once creation succeeds; dropping on failure automatically rolls back.
 pub(crate) fn reserve_card_slab(bytes: u64) -> Option<SlabReservation> {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
     let texheap_now = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    let reserved = reserve_slab_in(&mut l, texheap_now, bytes)?;
+    let ownedslab_now = crate::ownedslab::reserved();
+    let reserved = reserve_slab_in(&mut l, texheap_now, ownedslab_now, bytes)?;
     Some(SlabReservation { bytes: reserved })
 }
 
@@ -903,7 +961,7 @@ pub(crate) fn account_card_slab(bytes: u64) -> SlabReservation {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget ([`placement_cap`]). Copies are made as
+/// under the copy admission limit ([`copy_placement_cap`]). Copies are made as
 /// the world loads, before its textures and targets are on the card: the
 /// fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
@@ -912,31 +970,96 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed.saturating_add(look.slab_bytes()), upscaler_on()) {
+    if bytes > look.room(f) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
-fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+impl Look {
+    fn record(&mut self, frame: u64, figures: Option<Figures>) {
+        if frame < self.frame || frame > self.frame.saturating_add(1) {
+            self.over_since = None;
+        }
+        if pressure_figures(figures).is_some_and(|f| f.used > f.target()) {
+            self.over_since.get_or_insert(frame);
+        } else {
+            self.over_since = None;
+        }
+        self.frame = frame;
+        self.figures = figures;
+    }
+
+    fn demote_due(&self, pending: u64, force: bool) -> bool {
+        let Some(f) = pressure_figures(self.figures) else { return false };
+        let sustained = self.over_since.is_some_and(|first| self.frame.saturating_sub(first) >= 2);
+        (force || f.budget < SHARE_UNDER)
+            && (f.used >= f.budget || sustained)
+            && f.used.saturating_sub(pending) > f.target().saturating_sub(128 << 20)
+    }
+
+    fn room(&self, f: Figures) -> u64 {
+        static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+            std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
+                .map(|mib| mib.saturating_mul(1 << 20))
+        });
+        let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
+        let cap = copy_placement_cap(f.budget, upscaler, *RESERVE);
+        let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
+        cap.saturating_sub(f.used)
+            .saturating_sub(self.placed)
+            .saturating_sub(self.slab_bytes())
+            .saturating_sub(slabs)
+    }
 }
 
+/// Keep the placement reserve separate from texture pressure and compaction.
+/// An explicit zero restores the original cap, including its RR/FG allowance.
+fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+    let room = match reserve {
+        Some(0) => return placement_cap(budget, upscaler),
+        Some(bytes) => bytes,
+        None if budget >= SHARE_UNDER => 0,
+        None if upscaler => 768 << 20,
+        None => 512 << 20,
+    };
+    (budget / 10 * 8).saturating_sub(room).max(budget / 2)
+}
+
+/// Nonblocking recheck for the shadow owner. The caller owns the mode
+/// switch and supplies bytes already scheduled for release.
+#[allow(dead_code)]
+pub(crate) fn demote_due(pending: u64, force: bool) -> bool {
+    LOOK.try_lock().is_ok_and(|l| {
+        l.frame == crate::frame::current() && l.at.is_some_and(|at| at.elapsed() < HELD) && l.demote_due(pending, force)
+    })
+}
+
+/// Arm the promotion cooldown after publishing a cold mirror demotion.
+#[allow(dead_code)]
+pub(crate) fn note_demotion(frame: u64) {
+    placeline::COOLDOWN_UNTIL.fetch_max(frame.saturating_add(600), Relaxed);
+}
+
+#[cfg(test)]
 fn has_placement_room_in(
     f: Figures,
     texheap_grown: u64,
     placed_and_slabs: u64,
     bytes: u64,
     upscaler: bool,
+    reserve: Option<u64>,
 ) -> bool {
     if f.budget == 0 {
         return true;
     }
-    bytes <= placement_room_since(f, texheap_grown.saturating_add(placed_and_slabs), upscaler)
+    let cap = copy_placement_cap(f.budget, upscaler, reserve);
+    let used = f.used.saturating_add(texheap_grown).saturating_add(placed_and_slabs);
+    bytes <= cap.saturating_sub(used)
 }
 
-/// Read-only check of whether `bytes` still fits under [`placement_cap`],
+/// Read-only check of whether `bytes` still fits under [`copy_placement_cap`],
 /// accounting for texture-heap growth, pending placements and card-side slabs
 /// since the active sample. Unlike [`may_place`], this does not mutate
 /// `look.placed` (callers that still allocate on card account via
@@ -946,14 +1069,11 @@ pub(crate) fn has_placement_room(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
+    if f.budget == 0 {
+        return true;
+    }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(look.heaps));
-    has_placement_room_in(
-        f,
-        grown,
-        look.placed.saturating_add(look.slab_bytes()),
-        bytes,
-        upscaler_on(),
-    )
+    bytes <= look.room(f).saturating_sub(grown)
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -963,26 +1083,15 @@ pub(crate) fn has_placement_room(bytes: u64) -> bool {
 /// guides are about 100 MB and frame generation's input copies 30 to 45 MB
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
-/// Extra room held on a tight-budget card while Ray Reconstruction or frame
-/// generation is actively allocating: cold copies placed during the load,
-/// before either arms, must not crowd out what they make for themselves.
-/// (Adapted from skuza-oss/vodka #547.)
-const UPSCALER_ACTIVE_EXTRA: u64 = 256 << 20;
 
-/// The use the copies placed on the card may bring the card's to: four
+/// The legacy placement limit, still used for texture compaction: four
 /// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] — always there, even before Ray Reconstruction or frame
-/// generation arms, plus [`UPSCALER_ACTIVE_EXTRA`] while one is active. A
+/// [`SHARE_UNDER`] while Ray Reconstruction or frame generation is on. A
 /// copy past it is placed in the PC's memory, which costs reads over the
 /// bus; past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
-    if budget < SHARE_UNDER {
-        let reserve = if upscaler { UPSCALER_ROOM + UPSCALER_ACTIVE_EXTRA } else { UPSCALER_ROOM };
-        cap.saturating_sub(reserve)
-    } else {
-        cap
-    }
+    if budget < SHARE_UNDER && upscaler { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -992,7 +1101,7 @@ fn upscaler_on() -> bool {
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
-/// copy placement cap, or sooner if the card is within 256 MiB of its target.
+/// legacy placement cap, or sooner if the card is within 256 MiB of its target.
 /// A copy can still spill earlier because [`may_place`] also counts the
 /// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
@@ -1006,7 +1115,7 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed.saturating_add(look.slab_bytes()), upscaler_on()))
+    look.figures.map_or(0, |f| look.room(f))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -1184,10 +1293,10 @@ mod tests {
 
     #[test]
     fn growth_counts_copies_since_sample() {
-        assert!(fits_growth(100, 70, 10, 15, 5));
-        assert!(!fits_growth(100, 70, 10, 15, 6));
-        assert!(fits_growth(100, 70, 0, 15, 6));
-        assert!(!fits_growth(u64::MAX, u64::MAX, 1, 0, 1));
+        assert!(fits_growth(100, 70, 10, 15, 0, 5));
+        assert!(!fits_growth(100, 70, 10, 15, 0, 6));
+        assert!(fits_growth(100, 70, 0, 15, 0, 6));
+        assert!(!fits_growth(u64::MAX, u64::MAX, 1, 0, 0, 1));
     }
 
     #[test]
@@ -1198,11 +1307,25 @@ mod tests {
         let grown = 64 << 20;
         let at_look = GIB;
         let heaps = Some(at_look + grown);
-        assert!(may_grow_after((Some(f), at_look, 0), heaps, room - grown));
-        assert!(!may_grow_after((Some(f), at_look, 1), heaps, room - grown));
-        assert!(may_grow_after((Some(f), at_look, 1), heaps, room - grown - 1));
-        // No figures: the system reports none, so growth is allowed.
-        assert!(may_grow_after((None, at_look, u64::MAX), heaps, u64::MAX));
+        let mut l = Look { figures: Some(f), heaps: at_look, ..Look::default() };
+        assert!(may_grow_after(l, heaps, 0, room - grown));
+        l.placed = 1;
+        assert!(!may_grow_after(l, heaps, 0, room - grown));
+        assert!(may_grow_after(l, heaps, 0, room - grown - 1));
+        assert!(may_grow_after(Look::default(), heaps, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn slab_growth_and_in_flight_capacity_are_priced_once() {
+        let slab = 16 << 20;
+        let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        f.used = f.target() - slab - 3;
+        let l = Look { figures: Some(f), slabs: GIB, heaps: GIB, placed: 1, ..Look::default() };
+        assert!(may_grow_after(l, Some(GIB + 2), GIB, slab));
+        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, slab));
+        assert!(may_grow_after(l, Some(GIB + 2), GIB + slab, 0));
+        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, 1));
+        assert!(may_grow_after(l, Some(GIB + 2), 0, slab));
     }
 
     #[cfg(windows)]
@@ -1251,15 +1374,58 @@ mod tests {
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, (EIGHT_GB_BUDGET / 10 * 8).saturating_sub(UPSCALER_ROOM));
-        assert_eq!(plain - upscaled, UPSCALER_ACTIVE_EXTRA);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
-        // A placement that fits under the plain cap but eats the active upscaler's room is refused.
-        let f = Figures { used: upscaled, ..f };
-        assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ACTIVE_EXTRA);
+        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
+        assert_eq!(plain - upscaled, UPSCALER_ROOM);
+        assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, true, Some(0)), upscaled);
+        assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, false, Some(0)), plain);
+    }
+
+    #[test]
+    fn demotion_needs_consecutive_samples_and_stops_at_projected_headroom() {
+        let mut l = Look::default();
+        let mut f = Figures { budget: 6 * GIB, system: 6 * GIB, used: 0 };
+        f.used = f.target() + 1;
+        for frame in [1, 1, 2, 4, 5] {
+            l.record(frame, Some(f));
+            assert!(!l.demote_due(0, false));
+        }
+        l.record(6, Some(f));
+        assert!(l.demote_due(128 << 20, false));
+        assert!(!l.demote_due((128 << 20) + 1, false));
+        l.record(7, None);
+        assert!(!l.demote_due(0, true));
+        l.record(8, Some(Figures { used: f.budget, ..f }));
+        assert!(l.demote_due(0, false));
+        l.record(9, Some(Figures { used: SHARE_UNDER, budget: SHARE_UNDER, ..f }));
+        assert!(!l.demote_due(0, false));
+        assert!(l.demote_due(0, true));
+        l.record(10, Some(Figures { budget: 0, ..f }));
+        assert!(!l.demote_due(0, true));
+    }
+
+    #[test]
+    fn tight_copy_reserve_does_not_move_pressure_or_compaction() {
+        for budget in [5226 << 20, 7064 << 20, SHARE_UNDER, 11500 << 20] {
+            let f = Figures { budget, system: budget, used: 0 };
+            let base = budget / 10 * 8;
+            for upscaler in [false, true] {
+                let tight = budget < SHARE_UNDER;
+                let reserve = if !tight { 0 } else if upscaler { 768 << 20 } else { 512 << 20 };
+                let legacy = base - if tight && upscaler { UPSCALER_ROOM } else { 0 };
+                let expected_target = if tight {
+                    budget - (budget / 12).max(MARGIN_TIGHT)
+                } else {
+                    budget - (budget / 32).max(MARGIN_LEAST)
+                };
+                assert_eq!(copy_placement_cap(budget, upscaler, None), base - reserve);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(0)), legacy);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(u64::MAX)), budget / 2);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(1 << 20)), base - (1 << 20));
+                assert_eq!(compaction_threshold_for(f, upscaler), legacy);
+                assert_eq!(f.target(), expected_target);
+            }
+        }
+        assert_eq!(copy_placement_cap(GIB, true, None), GIB / 2);
     }
 
     #[test]
@@ -1289,14 +1455,14 @@ mod tests {
         let plain = compaction_threshold_for(f, false);
         assert_eq!(plain, placement_cap(f.budget, false));
         assert!(plain < f.target() - (256 << 20));
-        assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ACTIVE_EXTRA);
+        assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ROOM);
         for budget in [SHARE_UNDER, 16 * GIB] {
             assert_eq!(compaction_threshold_for(card(budget), true), placement_cap(budget, false));
         }
-        // On a small budget the always-held upscaler room is the tighter cap.
+        // On a tiny budget, `target() - 256 MiB` is tighter than the plain 80% placement cap.
         let tiny = card(2 * GIB);
-        assert_eq!(compaction_threshold_for(tiny, false), placement_cap(tiny.budget, false));
-        assert!(placement_cap(tiny.budget, false) < tiny.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(tiny, false), tiny.target() - (256 << 20));
+        assert!(tiny.target() - (256 << 20) < placement_cap(tiny.budget, false));
         assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
     }
 
@@ -1502,15 +1668,23 @@ mod tests {
         assert_eq!(over_budget_policy_for(Some("0"), true), OverBudgetPolicy::Capped);
         assert_eq!(over_budget_policy_for(Some("1"), true), OverBudgetPolicy::Uncapped);
 
-        // Mild overrun (<= +512 MiB) keeps level 2 (#2766 crisp near band).
+        // 6 GB class (< 6.5 GiB): mild overrun (<= +256 MiB) keeps level 2 (#2766 crisp near band).
         assert_eq!(fig(budget + 1).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
-        assert_eq!(fig(budget + SEVERE_OVER_L3).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
-        // Moderate overrun (> +512 MiB, <= +1024 MiB) steps to level 3.
-        assert_eq!(fig(budget + SEVERE_OVER_L3 + 1).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
-        assert_eq!(fig(budget + SEVERE_OVER_L4).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
-        // Severe physical-VRAM overrun (> +1024 MiB, e.g. 6744 MiB on 6 GB card) unlocks level 4.
-        assert_eq!(fig(budget + SEVERE_OVER_L4 + 1).pressure_floor_with(OverBudgetPolicy::Graduated), MOST_PRESSURE);
+        assert_eq!(fig(budget + SEVERE_OVER_L3_SMALL).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
+        // Moderate overrun (> +256 MiB, <= +640 MiB) steps to level 3 before 6 GB physical VRAM saturates.
+        assert_eq!(fig(budget + SEVERE_OVER_L3_SMALL + 1).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
+        assert_eq!(fig(budget + SEVERE_OVER_L4_SMALL).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
+        // Severe physical-VRAM overrun (> +640 MiB, ~5866 MiB on 6 GB card) unlocks level 4.
+        assert_eq!(fig(budget + SEVERE_OVER_L4_SMALL + 1).pressure_floor_with(OverBudgetPolicy::Graduated), MOST_PRESSURE);
         assert_eq!(fig(6744 * MIB).pressure_floor_with(OverBudgetPolicy::Graduated), MOST_PRESSURE);
+
+        // 8 GB tight cards (6.5..10 GiB) retain the wider +512 / +1024 MiB thresholds.
+        let eight_gb = 7064 * MIB;
+        let fig8 = |used: u64| Figures { budget: eight_gb, system: eight_gb, used };
+        assert_eq!(fig8(eight_gb + SEVERE_OVER_L3).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
+        assert_eq!(fig8(eight_gb + SEVERE_OVER_L3 + 1).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
+        assert_eq!(fig8(eight_gb + SEVERE_OVER_L4).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
+        assert_eq!(fig8(eight_gb + SEVERE_OVER_L4 + 1).pressure_floor_with(OverBudgetPolicy::Graduated), MOST_PRESSURE);
 
         // Explicit `=0` strictly caps at level 2 even on severe overflow; `=1` jumps to 4 immediately.
         assert_eq!(fig(budget + 2048 * MIB).pressure_floor_with(OverBudgetPolicy::Capped), CARD_OVER_MOST);
@@ -1522,7 +1696,7 @@ mod tests {
         assert_eq!(run(&mut p, severe, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         let mild_full = Sample {
             pool_milli: 990,
-            card_floor: fig(budget + 256 * MIB).pressure_floor_with(OverBudgetPolicy::Graduated),
+            card_floor: fig(budget + 128 * MIB).pressure_floor_with(OverBudgetPolicy::Graduated),
             ..CALM
         };
         assert_eq!(run(&mut p, mild_full, LOWER_FRAMES * 8), [3, 2]);
@@ -1591,57 +1765,60 @@ mod tests {
             at: None,
             figures: Some(initial),
             heaps: 100 << 20,
+            slabs: 0,
             placed: 0,
             slabs_pending: 0,
             slabs_committed: 0,
+            over_since: None,
         };
         // 1. First 16 MiB slab fits in 20 MiB headroom; second is refused.
-        let b1 = reserve_slab_in(&mut l, 100 << 20, SLAB).expect("first slab fits");
+        let b1 = reserve_slab_in(&mut l, 100 << 20, 0, SLAB).expect("first slab fits");
         assert_eq!((b1, l.slabs_pending, l.slabs_committed), (SLAB, SLAB, 0));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
 
-        // 2. A concurrent sample refresh BEFORE CreateHeap finishes must NOT drop
-        //    the in-flight pending reservation.
+        // 2. A concurrent sample refresh BEFORE CreateCommittedResource finishes must NOT
+        //    drop the in-flight pending reservation.
         l.reset_sample(Some(initial), 100 << 20);
         assert_eq!((l.slabs_pending, l.slabs_committed), (SLAB, 0));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
 
         // 3. Committing moves the 16 MiB into slabs_committed, keeping it counted
         //    for the remainder of the current sample.
         commit_slab_in(&mut l, b1);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, SLAB));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
 
-        // 4. The NEXT sample refresh (now reflecting the created heap in DXGI)
+        // 4. The NEXT sample refresh (now reflecting the created buffer in DXGI)
         //    clears slabs_committed cleanly.
         l.reset_sample(Some(Figures { used: initial.used + SLAB, ..initial }), 100 << 20);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, 0));
 
-        // 5. Rolling back a failed CreateHeap restores headroom even after a
-        //    concurrent sample refresh happened while CreateHeap was in flight.
+        // 5. Rolling back a failed allocation restores headroom even after a
+        //    concurrent sample refresh happened while creation was in flight.
         l.reset_sample(Some(initial), 100 << 20);
-        let b2 = reserve_slab_in(&mut l, 100 << 20, SLAB).expect("fits again");
+        let b2 = reserve_slab_in(&mut l, 100 << 20, 0, SLAB).expect("fits again");
         l.reset_sample(Some(initial), 100 << 20);
         rollback_slab_in(&mut l, b2);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, 0));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_some());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_some());
 
-        // 6. Texheap growth since the sample also counts against remaining headroom.
+        // 6. Texheap and ownedslab growth since the sample both count against headroom.
         l.slabs_pending = 0;
-        assert!(reserve_slab_in(&mut l, 108 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 108 << 20, 0, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 8 << 20, SLAB).is_none());
 
         // 7. A reservation taken while DXGI figures are temporarily `None` still
-        //    records `slabs_pending`, so if figures appear before CreateHeap finishes,
+        //    records `slabs_pending`, so if figures appear before creation finishes,
         //    the in-flight and committed bytes are accounted for.
         l.reset_sample(None, 0);
-        let b3 = reserve_slab_in(&mut l, 0, SLAB).expect("unbounded while figures are None");
+        let b3 = reserve_slab_in(&mut l, 0, 0, SLAB).expect("unbounded while figures are None");
         assert_eq!((b3, l.slabs_pending, l.slabs_committed), (SLAB, SLAB, 0));
         l.reset_sample(Some(initial), 100 << 20);
         assert_eq!((l.slabs_pending, l.slabs_committed), (SLAB, 0));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
         commit_slab_in(&mut l, b3);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, SLAB));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
 
         // 8. Unconditional accounting for emergency card fallbacks still tracks
         //    pending/committed VRAM across sample refreshes and rolls back on failure.
@@ -1649,18 +1826,18 @@ mod tests {
         let b4 = account_slab_in(&mut l, 8 << 20);
         assert_eq!((b4, l.slabs_pending, l.slabs_committed), (8 << 20, 8 << 20, 0));
         // Only 12 MiB left under target now, so a 16 MiB budgeted reservation is refused.
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
         l.reset_sample(Some(initial), 100 << 20);
         assert_eq!((l.slabs_pending, l.slabs_committed), (8 << 20, 0));
         commit_slab_in(&mut l, b4);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, 8 << 20));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_none());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_none());
         // Rollback case for a failed emergency allocation.
         l.reset_sample(Some(initial), 100 << 20);
         let b5 = account_slab_in(&mut l, 8 << 20);
         rollback_slab_in(&mut l, b5);
         assert_eq!((l.slabs_pending, l.slabs_committed), (0, 0));
-        assert!(reserve_slab_in(&mut l, 100 << 20, SLAB).is_some());
+        assert!(reserve_slab_in(&mut l, 100 << 20, 0, SLAB).is_some());
     }
 
     #[test]
@@ -1698,16 +1875,16 @@ mod tests {
         assert!(latch_budget_class(&small_cell, || panic!("must not query once latched"), is_small_budget));
 
         let budget = 5226 * MIB;
-        let cap = placement_cap(budget, false);
+        let cap = copy_placement_cap(budget, false, None);
         let f = Figures { budget, system: budget, used: cap - 16 * MIB };
-        assert!(has_placement_room_in(f, 0, 0, 16 * MIB, false));
-        assert!(!has_placement_room_in(f, 0, 0, 16 * MIB + 1, false));
+        assert!(has_placement_room_in(f, 0, 0, 16 * MIB, false, None));
+        assert!(!has_placement_room_in(f, 0, 0, 16 * MIB + 1, false, None));
         // Texheap growth and in-flight/committed slabs count against placement room.
-        assert!(!has_placement_room_in(f, 8 * MIB, 8 * MIB, 1, false));
-        assert!(has_placement_room_in(f, 8 * MIB, 0, 8 * MIB, false));
-        // Active upscaler / FG lowers placement_cap further.
-        assert!(!has_placement_room_in(f, 0, 0, 1, true));
+        assert!(!has_placement_room_in(f, 8 * MIB, 8 * MIB, 1, false, None));
+        assert!(has_placement_room_in(f, 8 * MIB, 0, 8 * MIB, false, None));
+        // Active upscaler / FG lowers copy_placement_cap further.
+        assert!(!has_placement_room_in(f, 0, 0, 1, true, None));
         // Zero DXGI budget never falsely denies placement room.
-        assert!(has_placement_room_in(Figures { budget: 0, system: 0, used: 100 * MIB }, 0, 0, 16 * MIB, true));
+        assert!(has_placement_room_in(Figures { budget: 0, system: 0, used: 100 * MIB }, 0, 0, 16 * MIB, true, None));
     }
 }
