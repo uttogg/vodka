@@ -4846,6 +4846,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
 // the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
+// larp: thread-local heap excluded during compaction relocation (`shim.cpp::relocate`) so an
+// equal-occupancy source block at the front of `m_Blocks` cannot mask a valid peer destination.
+thread_local ID3D12Heap* g_LarpExcludeHeap = nullptr;
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -8960,6 +8963,10 @@ HRESULT BlockVector::AllocatePage(
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            if (g_LarpExcludeHeap != nullptr && pCurrBlock->GetHeap() == g_LarpExcludeHeap)
+            {
+                continue;
+            }
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,

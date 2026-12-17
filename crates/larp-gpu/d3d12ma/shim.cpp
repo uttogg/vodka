@@ -74,7 +74,19 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 namespace D3D12MA {
 // D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
 extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+// D3D12MemAlloc.cpp: thread-local source heap skipped by BlockVector::AllocatePage during relocation.
+extern thread_local ID3D12Heap* g_LarpExcludeHeap;
 }
+
+struct ExcludeHeapGuard {
+    ID3D12Heap* prev;
+    explicit ExcludeHeapGuard(ID3D12Heap* heap) noexcept : prev(D3D12MA::g_LarpExcludeHeap) {
+        D3D12MA::g_LarpExcludeHeap = heap;
+    }
+    ~ExcludeHeapGuard() noexcept { D3D12MA::g_LarpExcludeHeap = prev; }
+    ExcludeHeapGuard(const ExcludeHeapGuard&) = delete;
+    ExcludeHeapGuard& operator=(const ExcludeHeapGuard&) = delete;
+};
 
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
@@ -487,13 +499,23 @@ extern "C" BOOL larp_d3d12ma_sparse_stats(UINT64* pooled, UINT64* taken, UINT64*
 }
 
 struct PoolSpace {
-    UINT64 pooled, taken, elsewhere, revision;
-    bool sparse;
-    constexpr bool movable() const { return sparse && elsewhere != 0; }
+    UINT64 pooled, taken, elsewhere, sparse_free, max_sparse_free, revision, sparse_count;
+    // Non-sparse (> most) heaps always provide destination space. When a pool
+    // holds >= 2 sparse heaps, the sparsest heap(s) can also coalesce into peer
+    // sparse heaps (excluding one sparsest heap's own free space so a lone
+    // sparse heap never looks movable).
+    constexpr UINT64 destination_free() const {
+        const UINT64 peer_free = sparse_count >= 2 ? (sparse_free - max_sparse_free) : 0;
+        return elsewhere + peer_free;
+    }
+    constexpr bool movable() const { return sparse_count != 0 && destination_free() != 0; }
 };
-static_assert(!PoolSpace{100, 20, 0, 0, true}.movable());
-static_assert(!PoolSpace{100, 80, 20, 0, false}.movable());
-static_assert(PoolSpace{200, 100, 20, 0, true}.movable());
+static_assert(!PoolSpace{100, 20, 0, 80, 80, 0, 1}.movable());
+static_assert(!PoolSpace{100, 80, 20, 0, 0, 0, 0}.movable());
+static_assert(PoolSpace{200, 100, 20, 80, 80, 0, 1}.movable());
+static_assert(PoolSpace{200, 80, 0, 120, 60, 0, 2}.movable());
+static_assert(PoolSpace{200, 80, 0, 120, 60, 0, 2}.destination_free() == 60);
+static_assert(!PoolSpace{200, 200, 0, 0, 0, 0, 2}.movable());
 
 // The last page can be short. Keep it separate so a permanently blocked
 // prefix cannot consume the refusal budget again before the tail is tried.
@@ -522,12 +544,15 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 pool.pooled += size;
                 pool.taken += held.taken;
                 pool.revision = heaps->revision[held.pool];
+                const UINT64 heap_free = size - (std::min)(held.taken, size);
                 if (held.taken * 1000 <= size * most) {
                     growth();
                     found.push_back({held.taken, reinterpret_cast<UINT64>(heap), held.pool});
-                    pool.sparse = true;
+                    pool.sparse_count += 1;
+                    pool.sparse_free += heap_free;
+                    if (heap_free > pool.max_sparse_free) pool.max_sparse_free = heap_free;
                 } else {
-                    pool.elsewhere += size - (std::min)(held.taken, size);
+                    pool.elsewhere += heap_free;
                 }
             }
         }
@@ -536,7 +561,7 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         });
         for (const auto& pool : pools) {
             if (!pool.movable()) continue;
-            *free += pool.elsewhere;
+            *free += pool.destination_free();
             last_sparse.pooled += pool.pooled;
             last_sparse.taken += pool.taken;
         }
@@ -568,13 +593,21 @@ extern "C" UINT32 larp_d3d12ma_last_refusal() noexcept {
     return static_cast<UINT32>(last_refusal);
 }
 
-static constexpr bool fuller(UINT64 there, UINT64 here) { return here != 0 && there > here; }
-static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
+// Allow coalescing into any non-empty distinct heap that holds at least as
+// much as the source heap (`there >= here`). `Piece` raises the destination's
+// `taken` synchronously on placement before the next serialized relocation runs,
+// so equal-occupancy sparse heaps break their tie immediately and drain in one
+// direction while empty retained blocks (`there == 0`) remain rejected.
+static constexpr bool can_coalesce_into(UINT64 there, UINT64 here) {
+    return here != 0 && there >= here;
+}
+static_assert(can_coalesce_into(10, 10) && !can_coalesce_into(0, 10) && !can_coalesce_into(10, 0) &&
+              !can_coalesce_into(9, 10) && can_coalesce_into(11, 10));
 
-// A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
-// there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
-// the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
-// place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
+// A texture like `old` (its description and pool) in `state`, placed in the free space of a distinct
+// non-empty heap that holds at least as much as `old`'s heap holds: no heap is made for it. `old` is
+// left as it is; the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there
+// is no such place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
                        ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
     Piece* from = piece_of(old);
@@ -595,12 +628,20 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    HRESULT hr = E_FAIL;
+    {
+        // Exclude `old_heap` while searching `m_Blocks` so an equal-occupancy
+        // source block at the front of the list cannot mask a valid peer heap.
+        ExcludeHeapGuard skip_source(old_heap);
+        hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    }
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
         return hr;
     }
-    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
+    // Only into a non-empty distinct heap that holds at least as much as the one
+    // it leaves, so two equal-occupancy sparse heaps can coalesce without
+    // spilling into an empty retained block or ping-ponging back.
     bool denser = false;
     try {
         if (allocation->GetHeap() != old_heap) {
@@ -609,7 +650,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
             auto was = heaps->taken.find(old_heap);
             const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
             const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = fuller(there, here);
+            denser = can_coalesce_into(there, here);
         }
     } catch (...) {
         // Nothing holds the allocation yet.

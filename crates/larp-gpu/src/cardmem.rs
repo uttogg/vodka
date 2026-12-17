@@ -146,7 +146,7 @@ impl Figures {
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals -
     /// graduated on a tight-budget card ([`over_budget_policy`]), where mild
     /// overruns hold [`CARD_OVER_MOST`] (#2766) while deeper physical-VRAM
-    /// overruns step to level 3 / 4 (`+256 / +640 MiB` on `< 6.5 GiB`
+    /// overruns step to level 3 / 4 (`+384 / +640 MiB` on `< 6.5 GiB`
     /// 6 GB-class budgets; `+512 / +1024 MiB` on larger tight budgets).
     fn pressure_floor(&self) -> u32 {
         self.pressure_floor_with(over_budget_policy(self.budget))
@@ -465,9 +465,10 @@ const SEVERE_OVER_L3: u64 = 512 << 20;
 const SEVERE_OVER_L4: u64 = 1024 << 20;
 /// Earlier graduated over-budget thresholds on 6 GB-class budgets (`< 6.5 GiB`
 /// DXGI budget, e.g. RTX 3060 6 GB with ~5226 MiB DXGI budget / 5994 MiB
-/// physical VRAM): step to level 3 past `+256 MiB` and level 4 past `+640 MiB`
+/// physical VRAM): step to level 3 past `+384 MiB` (avoiding premature 2-level
+/// distant-texture blur on mild driving spikes) and level 4 past `+640 MiB`
 /// before physical VRAM saturates into WDDM paging.
-const SEVERE_OVER_L3_SMALL: u64 = 256 << 20;
+const SEVERE_OVER_L3_SMALL: u64 = 384 << 20;
 const SEVERE_OVER_L4_SMALL: u64 = 640 << 20;
 
 fn severe_over_thresholds(budget: u64) -> (u64, u64) {
@@ -484,7 +485,7 @@ fn severe_over_thresholds(budget: u64) -> (u64, u64) {
 /// [`CARD_OVER_MOST`] so mild overruns keep the nearest band sharp (#2766).
 /// When unset on tight cards, [`OverBudgetPolicy::Graduated`] keeps level 2
 /// for mild overruns while adding a graduated escape valve (level 3 / 4 past
-/// `+256 / +640 MiB` on `< 6.5 GiB` budgets or `+512 / +1024 MiB` on larger
+/// `+384 / +640 MiB` on `< 6.5 GiB` budgets or `+512 / +1024 MiB` on larger
 /// tight cards) if VRAM overflows deeply into WDDM paging.
 /// `LARP_NEAR_THIN_OVER_BUDGET=1` requests [`OverBudgetPolicy::Uncapped`],
 /// `=0` strictly caps at level 2 anywhere; pool refusals still reach
@@ -1668,10 +1669,10 @@ mod tests {
         assert_eq!(over_budget_policy_for(Some("0"), true), OverBudgetPolicy::Capped);
         assert_eq!(over_budget_policy_for(Some("1"), true), OverBudgetPolicy::Uncapped);
 
-        // 6 GB class (< 6.5 GiB): mild overrun (<= +256 MiB) keeps level 2 (#2766 crisp near band).
+        // 6 GB class (< 6.5 GiB): mild overrun (<= +384 MiB) keeps level 2 (#2766 crisp near band).
         assert_eq!(fig(budget + 1).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
         assert_eq!(fig(budget + SEVERE_OVER_L3_SMALL).pressure_floor_with(OverBudgetPolicy::Graduated), CARD_OVER_MOST);
-        // Moderate overrun (> +256 MiB, <= +640 MiB) steps to level 3 before 6 GB physical VRAM saturates.
+        // Moderate overrun (> +384 MiB, <= +640 MiB) steps to level 3 before 6 GB physical VRAM saturates.
         assert_eq!(fig(budget + SEVERE_OVER_L3_SMALL + 1).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
         assert_eq!(fig(budget + SEVERE_OVER_L4_SMALL).pressure_floor_with(OverBudgetPolicy::Graduated), 3);
         // Severe physical-VRAM overrun (> +640 MiB, ~5866 MiB on 6 GB card) unlocks level 4.

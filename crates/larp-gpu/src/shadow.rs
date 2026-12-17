@@ -293,7 +293,7 @@ const CARD_MOST: u64 = 1024 << 20;
 /// Tighter default copy cap on `< 6.5 GiB` budgets (RTX 3060 6 GB, etc.):
 /// prevents `Copies` from grabbing hundreds of MiB during early loads before
 /// `Textures` and `RayTracing` arrive; excess copies stay in system RAM.
-const CARD_MOST_SMALL: u64 = 192 << 20;
+const CARD_MOST_SMALL: u64 = 128 << 20;
 
 fn parse_mb_override(raw: Option<&str>) -> Option<u64> {
     raw.and_then(|s| s.trim().parse::<u64>().ok())
@@ -520,7 +520,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 /// Tighter default mapped-window VRAM cap on `< 6.5 GiB` budgets: keeps loose
 /// windows from consuming excessive BAR1/VRAM headroom on 6 GB cards.
-const WINDOW_MAPPED_MOST_SMALL: u64 = 128 << 20;
+const WINDOW_MAPPED_MOST_SMALL: u64 = 64 << 20;
 
 fn window_mapped_most_for(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     if let Some(bytes) = parse_mb_override(override_mb) {

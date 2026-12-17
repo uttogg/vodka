@@ -278,11 +278,11 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
 }
 
 /// A texture like `old` (its description, in the copy-destination state),
-/// placed in the free space of a heap that holds more than `old`'s heap: no
-/// heap is made for it. `None` where there is no such room, or `old` was not
-/// placed in a pool's heap. `old` is left as it is: the caller copies it into
-/// the new texture and lets it go, and its heap empties with the last.
-/// (LarpCity PR #5691: heap compaction.)
+/// placed in the free space of a distinct non-empty heap that holds at least as
+/// much as `old`'s heap: no heap is made for it. `None` where there is no such
+/// room, or `old` was not placed in a pool's heap. `old` is left as it is: the
+/// caller copies it into the new texture and lets it go, and its heap empties
+/// with the last. (LarpCity PR #5691: heap compaction.)
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
     let allocator = ALLOCATOR.get()?.as_ref()?;
@@ -314,12 +314,26 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// worth and a quarter of the heaps, the free space is stranded in heaps
 /// that hold a few textures each. With the card past its target
 /// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then. Only past the budget do we accept two blocks
-/// of slack, leaving one spare after reclaiming a whole block.
+/// thins textures then. Once past the hard budget on any card — or past the
+/// target on 6 GB-class budgets (`< 6.5 GiB`) — two blocks of slack suffice,
+/// leaving one spare after reclaiming a whole block.
 /// (LarpCity PR #5691: heap compaction.)
+pub(crate) fn compaction_wanted_for(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    allow_two_blocks: bool,
+) -> bool {
+    compaction_wanted_with(heaps, taken, block, card_over, || allow_two_blocks)
+}
+
+#[cfg(test)]
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     compaction_wanted_with(heaps, taken, block, card_over, || {
-        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+        crate::cardmem::figures().is_some_and(|f| {
+            f.over_budget() || crate::cardmem::is_small_budget(f.budget)
+        })
     })
 }
 
@@ -328,7 +342,7 @@ fn compaction_wanted_with(
     taken: u64,
     block: u64,
     card_over: bool,
-    over_budget: impl FnOnce() -> bool,
+    allow_two_blocks: impl FnOnce() -> bool,
 ) -> bool {
     let free = heaps.saturating_sub(taken);
     if block == 0 || free < 2 * block {
@@ -337,12 +351,13 @@ fn compaction_wanted_with(
     if free >= block * COMPACT_SLACK_BLOCKS {
         return card_over || free * 4 >= heaps;
     }
-    // The caller reports crossing the target. Only query the budget in
-    // the narrow range where the answer changes the decision.
-    card_over && over_budget()
+    // The caller reports crossing the target. On 6 GB-class budgets (or once
+    // past the hard DXGI budget on larger cards), two blocks of slack suffice
+    // to start reclaiming stranded texture heaps before budget overruns begin.
+    card_over && allow_two_blocks()
 }
 
-/// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
+/// [`compaction_wanted_for`]'s free space, in heaps. (LarpCity PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -456,6 +471,10 @@ mod tests {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
 
+    // Serialize WARP shim tests because `larp_d3d12ma_fail_growths` is a
+    // process-wide fault-injection counter in `shim.cpp`.
+    static SHIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The shim's counts of its heaps grow a map and a list, which throw where
     /// memory is short: the shim answers a failure and gives the allocator's
     /// piece back, and nothing is thrown across to Rust (which would end the
@@ -463,6 +482,7 @@ mod tests {
     /// (LarpCity PR #5691.)
     #[test]
     fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        let _serial = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::E_OUTOFMEMORY;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -530,6 +550,124 @@ mod tests {
     }
 
     #[test]
+    fn equal_occupancy_sparse_heaps_coalesce_even_from_first_block() {
+        let _serial = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI, D3D12 and shim calls on a WARP device/allocator
+        // owned by this test; all out pointers refer to live locals.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps)
+                .ok()
+                .expect("allocator");
+            // 1024x1024 RGBA8 = 4 MiB -> pool[3] (16 MiB blocks under BLOCK_COMPACT).
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1024,
+                Height: 1024,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap_of_raw = |tex: &ID3D12Resource| -> u64 {
+                let (mut h, mut t, mut s) = (0u64, 0u64, 0u64);
+                larp_d3d12ma_where(heaps, tex.as_raw(), &mut h, &mut t, &mut s);
+                h
+            };
+            let place = || -> ID3D12Resource {
+                let mut raw = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut raw,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .expect("place 4 MiB texture");
+                ID3D12Resource::from_raw(raw)
+            };
+
+            // Fill block 0 (4 x 4 MiB = 16 MiB) and spill 1 texture into block 1,
+            // then drop 3 textures from block 0 so both blocks hold exactly 4 MiB (25% <= 50%)
+            // while block 0 stays at index 0 of D3D12MA's `m_Blocks`.
+            let mut live: Vec<ID3D12Resource> = Vec::new();
+            let first_heap = {
+                let t = place();
+                let h = heap_of_raw(&t);
+                live.push(t);
+                h
+            };
+            let second_tex = loop {
+                let t = place();
+                let h = heap_of_raw(&t);
+                if h != first_heap {
+                    break t;
+                }
+                live.push(t);
+            };
+            let second_heap = heap_of_raw(&second_tex);
+            assert_ne!(first_heap, 0);
+            assert_ne!(second_heap, 0);
+            assert_ne!(first_heap, second_heap);
+            // Keep only 1 texture in block 0 and 1 texture in block 1 (equal occupancy).
+            let first_tex = live.remove(0);
+            drop(live);
+
+            // Both sparse blocks must be reported with nonzero peer destination free space.
+            let (mut sparse, mut count, mut free) = ([0u64; 8], 0u64, 0u64);
+            larp_d3d12ma_sparse(heaps, 500, sparse.as_mut_ptr(), 8, &mut count, &mut free);
+            assert_eq!(count, 2, "both equal-occupancy sparse heaps should be reported");
+            assert!(free > 0, "peer sparse heap must contribute destination free space");
+
+            // Relocating `first_tex` (in block 0, front of `m_Blocks`) must skip block 0
+            // via `g_LarpExcludeHeap` and land in `second_heap` on the very first attempt.
+            let mut moved_raw = std::ptr::null_mut();
+            let mut moved_bytes = 0u64;
+            let hr = larp_d3d12ma_relocate(
+                heaps,
+                device.as_raw(),
+                first_tex.as_raw(),
+                D3D12_RESOURCE_STATE_COPY_DEST.0,
+                &mut moved_raw,
+                &mut moved_bytes,
+            );
+            assert!(hr.is_ok(), "relocating from first equal-occupancy block must succeed: {hr:?}");
+            let moved_tex = ID3D12Resource::from_raw(moved_raw);
+            assert_eq!(heap_of_raw(&moved_tex), second_heap, "must coalesce into the peer sparse block");
+
+            // Retiring `first_tex` empties block 0, leaving only `second_heap` (lone sparse block -> free == 0).
+            drop(first_tex);
+            larp_d3d12ma_sparse(heaps, 500, sparse.as_mut_ptr(), 8, &mut count, &mut free);
+            assert_eq!(count, 1);
+            assert_eq!(free, 0, "lone sparse heap must not look movable");
+
+            drop(moved_tex);
+            drop(second_tex);
+        }
+    }
+
+    #[test]
     fn streaming_blocks_require_budget_and_headroom() {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
@@ -582,8 +720,11 @@ mod tests {
         let block = select_block_size(None, Some(rtx3060));
         assert_eq!(block, BLOCK_COMPACT);
         // 48 MiB working slack stays quiet instead of spinning compaction every frame;
-        // 96 MiB (3 blocks) still triggers compaction over target.
-        assert!(!compaction_wanted(784 << 20, 736 << 20, block, true));
-        assert!(compaction_wanted(784 << 20, 688 << 20, block, true));
+        // 64 MiB (2 blocks) starts compacting once over target on 6 GB budgets
+        // while still waiting for 96 MiB (3 blocks) on 8 GB+ cards within budget.
+        assert!(!compaction_wanted_with(784 << 20, 736 << 20, block, true, || true));
+        assert!(compaction_wanted_with(784 << 20, 720 << 20, block, true, || crate::cardmem::is_small_budget(rtx3060.budget)));
+        assert!(!compaction_wanted_with(784 << 20, 720 << 20, block, true, || crate::cardmem::is_small_budget(7064 << 20)));
+        assert!(compaction_wanted_with(784 << 20, 688 << 20, block, true, || false));
     }
 }

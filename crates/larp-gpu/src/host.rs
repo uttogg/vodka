@@ -4328,16 +4328,33 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// on 8 GB+ cards so idle `Pool::Bind` scratch never bloats VRAM).
 const SPARE_MOST: u64 = 64 << 20;
 const SPARE_MOST_TIGHT: u64 = 32 << 20;
+const SPARE_MOST_SMALL: u64 = 16 << 20;
+
+fn spare_cap(tight: bool, small: bool) -> u64 {
+    if small {
+        SPARE_MOST_SMALL
+    } else if tight {
+        SPARE_MOST_TIGHT
+    } else {
+        SPARE_MOST
+    }
+}
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
 const CARD_CONST_FIRST: u64 = 256 << 10;
 /// Overflow slab size for `HostList::card_constants` (`1 MiB`).
 const CARD_CONST_FULL: u64 = 1 << 20;
-/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB`).
+/// Global spare VRAM cap for pooled `card_constants` slabs (`32 MiB` on 8 GB+,
+/// `8 MiB` on `< 6.5 GiB` 6 GB-class budgets where live working set is ~1-2 MiB).
 /// Excess slabs returned on `HostList::reset()` / `Drop` are released outside
 /// the pool lock instead of hoarded.
 const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+const CARD_CONST_SPARE_MOST_SMALL: u64 = 8 << 20;
+
+fn card_const_cap(small: bool) -> u64 {
+    if small { CARD_CONST_SPARE_MOST_SMALL } else { CARD_CONST_SPARE_MOST }
+}
 
 /// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
 /// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
@@ -4348,17 +4365,24 @@ struct CardConstPool<T> {
     min_unused: [usize; 2],
     window_frame: u64,
     last_alloc_frame: u64,
+    cap: u64,
 }
 
 impl<T> CardConstPool<T> {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_cap(CARD_CONST_SPARE_MOST)
+    }
+
+    fn with_cap(cap: u64) -> Self {
         Self {
-            first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
-            full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
+            first: Vec::with_capacity((cap / CARD_CONST_FIRST) as usize),
+            full: Vec::with_capacity((cap / CARD_CONST_FULL) as usize),
             bytes: 0,
             min_unused: [0; 2],
             window_frame: 0,
             last_alloc_frame: 0,
+            cap,
         }
     }
 
@@ -4375,12 +4399,13 @@ impl<T> CardConstPool<T> {
         Some(slab)
     }
 
-    /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
+    /// Admits returned slabs up to `self.cap`. Excess slabs
     /// remain in `slabs` so the caller drops their COM resources outside the lock.
     fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
+        let cap = self.cap;
         let kept = slabs.extract_if(.., |&mut (_, size)| {
             if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
-                || size > CARD_CONST_SPARE_MOST.saturating_sub(self.bytes)
+                || size > cap.saturating_sub(self.bytes)
             {
                 return false;
             }
@@ -4398,7 +4423,7 @@ impl<T> CardConstPool<T> {
 }
 
 static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>>> =
-    std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
+    std::sync::LazyLock::new(|| Mutex::new(CardConstPool::with_cap(card_const_cap(crate::cardmem::small_budget()))));
 
 fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
     let spare = {
@@ -4428,7 +4453,9 @@ fn return_card_constants(constants: &Mutex<CardConstants>) {
         std::mem::take(&mut active.slabs)
     };
     if !slabs.is_empty() {
+        let cap = card_const_cap(crate::cardmem::small_budget());
         let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        pool.cap = cap;
         pool.give(&mut slabs);
         CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
     }
@@ -4551,12 +4578,12 @@ impl<T> Spare<T> {
 
     #[cfg(test)]
     fn with_card(is_card: fn(&T) -> bool) -> Self {
-        Self::with_budget(is_card, false)
+        Self::with_budget(is_card, false, false)
     }
 
-    fn with_budget(is_card: fn(&T) -> bool, tight: bool) -> Self {
+    fn with_budget(is_card: fn(&T) -> bool, tight: bool, small: bool) -> Self {
         // Preallocate both stacks so returns never grow them under the lock.
-        let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = spare_cap(tight, small);
         Spare {
             first: Vec::with_capacity((cap / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),
@@ -4638,10 +4665,14 @@ impl<T> CardConstPool<T> {
         if frame.saturating_sub(self.window_frame) < PRESSURE_WINDOW {
             return removed;
         }
-        if frame.saturating_sub(self.last_alloc_frame) >= ALLOCATION_COOLDOWN || self.bytes > (16 << 20) {
-            let mut budget = self.bytes.saturating_sub(8 << 20).min(8 << 20);
+        let small = self.cap <= CARD_CONST_SPARE_MOST_SMALL;
+        let surplus = if small { 4 << 20 } else { 16 << 20 };
+        let floor = if small { 2 << 20 } else { 8 << 20 };
+        let keep_min = if small { 1 } else { 2 };
+        if frame.saturating_sub(self.last_alloc_frame) >= ALLOCATION_COOLDOWN || self.bytes > surplus {
+            let mut budget = self.bytes.saturating_sub(floor).min(8 << 20);
             for (i, bin, size) in [(1, &mut self.full, CARD_CONST_FULL), (0, &mut self.first, CARD_CONST_FIRST)] {
-                let n = self.min_unused[i].saturating_sub(2).min((budget / size) as usize);
+                let n = self.min_unused[i].saturating_sub(keep_min).min((budget / size) as usize);
                 drain_cold(bin, n, |_| true, &mut removed);
                 budget -= n as u64 * size;
                 self.bytes -= n as u64 * size;
@@ -4668,7 +4699,13 @@ impl<T> Spare<T> {
         if frame.saturating_sub(self.window_frame) < window {
             return removed;
         }
-        let floor = if level == TrimPressure::OverBudget { 8 << 20 } else { 16 << 20 };
+        let small = self.cap <= SPARE_MOST_SMALL;
+        let floor = match (level, small) {
+            (TrimPressure::OverBudget, true) => 4 << 20,
+            (TrimPressure::OverBudget, false) => 8 << 20,
+            (_, true) => 8 << 20,
+            (_, false) => 16 << 20,
+        };
         let mut budget = self.card_bytes.saturating_sub(floor).min(4 * SCRATCH_CHUNK);
         for (i, bin, size) in [(1, &mut self.full, SCRATCH_CHUNK), (0, &mut self.first, SCRATCH_FIRST)] {
             let ready = frame.saturating_sub(self.last_alloc_frame[i]) >= ALLOCATION_COOLDOWN;
@@ -4748,10 +4785,17 @@ fn bind_trim_worker(mut trim: impl FnMut(TrimPressure) + Send + 'static) -> Opti
 
 fn trim_bind_on_worker(pressure: TrimPressure) {
     let frame = crate::frame::current();
+    let tight = crate::cardmem::tight_budget();
+    let small = crate::cardmem::small_budget();
+    {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = spare_cap(tight, small);
+    }
     trim_scratch(&SPARE, &ALIVE, frame, pressure);
     if pressure != TrimPressure::Calm {
+        let cap = card_const_cap(small);
         let removed = {
             let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            pool.cap = cap;
             let before = pool.bytes;
             let removed = pool.trim(frame);
             CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
@@ -4769,8 +4813,13 @@ fn trim_bind_on_worker(pressure: TrimPressure) {
 }
 
 /// Scratch chunks no list holds.
-static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Spare::with_budget(|c: &Chunk| c.card, crate::cardmem::tight_budget())));
+static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Spare::with_budget(
+        |c: &Chunk| c.card,
+        crate::cardmem::tight_budget(),
+        crate::cardmem::small_budget(),
+    ))
+});
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -4813,7 +4862,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// outside the pool lock.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = spare_cap(crate::cardmem::tight_budget(), crate::cardmem::small_budget());
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
@@ -4942,7 +4991,7 @@ mod scratch_pool_tests {
     #[test]
     fn tight_budget_caps_spare_admission_at_32_mib() {
         for (tight, cap) in [(true, 32 << 20), (false, 64 << 20)] {
-            let mut pool = Spare::with_budget(|_: &usize| true, tight);
+            let mut pool = Spare::with_budget(|_: &usize| true, tight, false);
             let mut returned = (0..17).map(|i| (i, SCRATCH_CHUNK)).collect();
             pool.give(&mut returned);
             assert_eq!(pool.card_bytes, cap);
@@ -5032,6 +5081,35 @@ mod scratch_pool_tests {
         assert!(p.trim(180).is_empty());
         assert_eq!(p.take(CARD_CONST_FULL), Some(19));
         assert_eq!(p.take(CARD_CONST_FIRST), Some(23));
+    }
+
+    #[test]
+    fn small_budget_caps_and_trims_bind_spares_tighter_than_eight_gb() {
+        assert_eq!(spare_cap(false, false), SPARE_MOST);
+        assert_eq!(spare_cap(true, false), SPARE_MOST_TIGHT);
+        assert_eq!(spare_cap(true, true), SPARE_MOST_SMALL);
+        assert_eq!(card_const_cap(false), CARD_CONST_SPARE_MOST);
+        assert_eq!(card_const_cap(true), CARD_CONST_SPARE_MOST_SMALL);
+
+        let mut spare = Spare::with_budget(|_: &usize| true, true, true);
+        let mut chunks: Vec<_> = (0..6).map(|i| (i, SCRATCH_CHUNK)).collect();
+        spare.give(&mut chunks);
+        assert_eq!(spare.card_bytes, SPARE_MOST_SMALL);
+        assert_eq!(chunks.len(), 2);
+        assert!(spare.trim(45, TrimPressure::Target).is_empty());
+        assert_eq!(spare.trim(90, TrimPressure::Target).len(), 2);
+        assert_eq!(spare.card_bytes, 8 << 20);
+        assert_eq!(spare.trim(135, TrimPressure::OverBudget).len(), 1);
+        assert_eq!(spare.card_bytes, 4 << 20);
+
+        let mut consts = CardConstPool::with_cap(CARD_CONST_SPARE_MOST_SMALL);
+        let mut slabs: Vec<_> = (0..12).map(|i| (i, CARD_CONST_FULL)).collect();
+        consts.give(&mut slabs);
+        assert_eq!(consts.bytes, CARD_CONST_SPARE_MOST_SMALL);
+        assert_eq!(slabs.len(), 4);
+        assert!(consts.trim(45).is_empty());
+        assert_eq!(consts.trim(90).len(), 6);
+        assert_eq!(consts.bytes, 2 << 20);
     }
 
     #[test]

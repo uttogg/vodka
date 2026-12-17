@@ -84,8 +84,20 @@ pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
 /// The sparse chunk size used by `crate::pieces`.
 const GEOMETRY_CHUNK: u64 = crate::pieces::CHUNK;
 
+fn geometry_heap_size_for(ultra_small: bool, tight: bool) -> u64 {
+    if ultra_small {
+        // 6 GB class (< 7 GiB): one 4 MiB geometry chunk per heap eliminates
+        // 4-12 MiB of stranded free space per partially-empty 16 MiB heap.
+        GEOMETRY_CHUNK
+    } else if tight {
+        GEOMETRY_CHUNK * 4
+    } else {
+        GEOMETRY_CHUNK * 8
+    }
+}
+
 fn geometry_heap_size(tight: bool) -> u64 {
-    GEOMETRY_CHUNK * if tight { 4 } else { 8 }
+    geometry_heap_size_for(false, tight)
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -205,10 +217,21 @@ fn card_heap_override(raw: &str) -> Option<u64> {
     }
 }
 
-fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<u64>) -> u64 {
+fn selected_heap_size(
+    kind: Kind,
+    automatic: impl FnOnce() -> u64,
+    ultra_small: impl FnOnce() -> bool,
+    card: Option<u64>,
+) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
-        Kind::CardGeometryTiles => geometry_heap_size(automatic() <= SMALL_CARD_HEAP),
+        Kind::CardGeometryTiles => {
+            if ultra_small() {
+                geometry_heap_size_for(true, true)
+            } else {
+                geometry_heap_size(automatic() <= SMALL_CARD_HEAP)
+            }
+        }
         Kind::Card => card.unwrap_or_else(automatic),
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
@@ -231,7 +254,12 @@ fn heap_size_of(kind: Kind) -> u64 {
     } else {
         None
     };
-    selected_heap_size(kind, || if kind == Kind::Card { card_heap_size() } else { heap_size() }, card)
+    selected_heap_size(
+        kind,
+        || if kind == Kind::Card { card_heap_size() } else { heap_size() },
+        is_ultra_small_card,
+        card,
+    )
 }
 
 impl Kind {
@@ -1038,7 +1066,7 @@ mod tests {
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(selected_heap_size(Kind::Card, heap_size, None), heap_size());
+        assert_eq!(selected_heap_size(Kind::Card, heap_size, || false, None), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
@@ -1060,8 +1088,12 @@ mod tests {
         assert!(matches!(kind.place(), crate::hostmem::Place::Card));
         assert_eq!(geometry_heap_size(true), 16 << 20);
         assert_eq!(geometry_heap_size(false), 32 << 20);
-        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, Some(HEAP)), 16 << 20);
-        assert_eq!(selected_heap_size(kind, || HEAP, Some(SMALL_CARD_HEAP)), 32 << 20);
+        assert_eq!(geometry_heap_size_for(true, true), 4 << 20);
+        assert_eq!(geometry_heap_size_for(false, true), 16 << 20);
+        assert_eq!(geometry_heap_size_for(false, false), 32 << 20);
+        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, || true, Some(HEAP)), 4 << 20);
+        assert_eq!(selected_heap_size(kind, || SMALL_CARD_HEAP, || false, Some(HEAP)), 16 << 20);
+        assert_eq!(selected_heap_size(kind, || HEAP, || false, Some(SMALL_CARD_HEAP)), 32 << 20);
         assert_eq!(fixed_kind(Kind::Upload, Geometry, 4 << 20), Kind::Upload);
         for size in [GEOMETRY_CHUNK - STEP, GEOMETRY_CHUNK + STEP] {
             assert_eq!(fixed_kind(Kind::Card, Geometry, size), Kind::Card);
@@ -1097,12 +1129,12 @@ mod tests {
             for (raw, mb) in [(" 32 ", 32), ("64", 64), ("128", 128)] {
                 let card = card_heap_override(raw);
                 assert_eq!(card, Some(mb << 20));
-                let size = selected_heap_size(Kind::Card, || panic!("no adapter query needed"), card);
+                let size = selected_heap_size(Kind::Card, || panic!("no adapter query needed"), || false, card);
                 assert_eq!(size, mb << 20);
                 assert!(size >= MOST && size.is_multiple_of(STEP));
-                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), FIXED_TILE_HEAP);
+                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), || false, card), FIXED_TILE_HEAP);
                 for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-                    assert_eq!(selected_heap_size(kind, || automatic, card), system);
+                    assert_eq!(selected_heap_size(kind, || automatic, || false, card), system);
                 }
             }
         }
@@ -1156,7 +1188,10 @@ mod tests {
             assert_eq!(card, None);
             for dedicated in [0, 6 << 30, 12 << 30] {
                 let auto = heap_size_for(dedicated);
-                assert_eq!(selected_heap_size(Kind::Card, || auto, card), auto);
+                assert_eq!(
+                    selected_heap_size(Kind::Card, || auto, || is_ultra_small_card_for(dedicated), card),
+                    auto
+                );
             }
         }
     }

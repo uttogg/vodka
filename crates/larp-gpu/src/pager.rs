@@ -445,7 +445,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
         return 0;
     }
     if physical < SIX_GB_PHYSICAL_UNDER {
-        return ((effective.saturating_mul(26)) / 100) & !0xFFFF;
+        return ((effective.saturating_mul(21)) / 100) & !0xFFFF;
     }
     third
 }
@@ -2430,10 +2430,10 @@ mod tests {
     #[test]
     fn auto_category_target_tightens_streamed_budget_on_six_gb_cards() {
         const MIB: u64 = 1 << 20;
-        // RTX 3060 Laptop 6 GB: 5226 MiB process budget, 6144 MiB physical -> 26% (~1358 MiB).
+        // RTX 3060 Laptop 6 GB: 5226 MiB process budget, 6144 MiB physical -> 21% (~1097 MiB).
         let target = auto_category_target(0, 5226 * MIB, 6 << 30, false);
-        assert_eq!(target, ((5226 * MIB * 26) / 100) & !0xFFFF);
-        assert_eq!(target >> 20, 1358);
+        assert_eq!(target, ((5226 * MIB * 21) / 100) & !0xFFFF);
+        assert_eq!(target >> 20, 1097);
         // Explicit --stream-budget still overrides on 6 GB cards.
         assert_eq!(auto_category_target(1600 * MIB, 5226 * MIB, 6 << 30, false), 1600 * MIB);
     }

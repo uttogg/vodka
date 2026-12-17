@@ -2833,7 +2833,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // few megabytes at a time: after a while of streaming most heaps hold a few
 // textures each, and the free space between them is the card's memory held
 // for nothing. So while the pools' free space is past their slack
-// (`crate::texheap::compaction_wanted`), the textures of the heaps that hold
+// (`crate::texheap::compaction_wanted_for`), the textures of the heaps that hold
 // least (at most half their size, `crate::texheap::sparse`) are moved into
 // the free space of fuller heaps, a few each frame: kept ones
 // (`Store::kept`) are dropped, shown ones copied on the card into a texture
@@ -2962,8 +2962,15 @@ struct SparseHeaps {
     pressure: Pressure,
 }
 
-fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool) -> bool {
-    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
+fn movable_pools(
+    pooled: u64,
+    taken: u64,
+    block: u64,
+    destination_free: u64,
+    over: bool,
+    allow_two_blocks: bool,
+) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted_for(pooled, taken, block, over, allow_two_blocks)
 }
 
 /// Heap statistics take allocator locks. Check pressure first and sample
@@ -2985,7 +2992,9 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     // SAFETY: sparse returns at most COMPACT_HEAPS ids. The shim checks
     // its own capacity before copying one revision per returned id.
     let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
-    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over) {
+    let allow_two_blocks = figures
+        .is_some_and(|(f, _)| f.over_budget() || crate::cardmem::is_small_budget(f.budget));
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, allow_two_blocks) {
         return None;
     }
     let pressure = Pressure {
@@ -5076,11 +5085,13 @@ mod kept_limit_tests {
     fn compaction_needs_both_movable_slack_and_compatible_destinations() {
         use super::movable_pools;
         const B: u64 = 32 << 20;
-        assert!(!movable_pools(8 * B, 4 * B, B, 0, true));
-        assert!(!movable_pools(8 * B, 6 * B, B, B, true));
-        assert!(!movable_pools(40 * B, 37 * B, B, B, false));
-        assert!(movable_pools(40 * B, 37 * B, B, B, true));
-        assert!(movable_pools(8 * B, 4 * B, B, B, false));
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true, false));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true, false));
+        assert!(movable_pools(8 * B, 6 * B, B, B, true, true));
+        assert!(!movable_pools(8 * B, 6 * B + 1, B, B, true, true));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false, true));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true, false));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false, false));
     }
 
     #[test]

@@ -78,6 +78,10 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const NORMAL_IDLE_US: u64 = 2_000_000;
 const PRESSURE_IDLE_US: u64 = 500_000;
 
+fn short_idle_for(f: crate::cardmem::Figures) -> bool {
+    f.over_budget() || (crate::cardmem::is_small_budget(f.budget) && f.used > f.target())
+}
+
 fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
     if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
 }
@@ -94,7 +98,7 @@ fn idle_timeout_us() -> u64 {
         if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
             return false;
         }
-        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        let over = crate::cardmem::figures().is_some_and(short_idle_for);
         if !over {
             CALM.set(Some((frame, now + 50_000)));
         }
@@ -747,7 +751,7 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for, short_idle_for};
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
@@ -756,6 +760,15 @@ mod tests {
         assert_eq!(idle_timeout_for(0, || true), 500_000);
         assert_eq!(idle_timeout_for(3, || unreachable!()), 500_000);
         assert_eq!(idle_timeout_for(4, || unreachable!()), 500_000);
+
+        // 6 GB budgets shorten idle unmapping as soon as VRAM crosses target;
+        // 8 GB+ budgets wait until over budget.
+        let six_gb = crate::cardmem::Figures { budget: 5226 << 20, system: 5226 << 20, used: 0 };
+        assert!(!short_idle_for(crate::cardmem::Figures { used: six_gb.target(), ..six_gb }));
+        assert!(short_idle_for(crate::cardmem::Figures { used: six_gb.target() + 1, ..six_gb }));
+        let eight_gb = crate::cardmem::Figures { budget: 7064 << 20, system: 7064 << 20, used: 0 };
+        assert!(!short_idle_for(crate::cardmem::Figures { used: eight_gb.target() + 1, ..eight_gb }));
+        assert!(short_idle_for(crate::cardmem::Figures { used: eight_gb.budget + 1, ..eight_gb }));
     }
 
     #[test]

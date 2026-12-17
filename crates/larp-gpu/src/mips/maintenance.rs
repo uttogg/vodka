@@ -528,12 +528,14 @@ impl Refusals {
         }
         let mut failures = 0;
         let mut driver_failures = 0;
+        let mut seen_deferred = 0usize;
         let mut last_refused = None;
         let placed = place_limited_indexed(order, limits, |idx, group| {
             let orig_index = (idx + rot) % order_len;
             let key = group_identity(group);
             let revision = sparse.revisions[group.rank];
             if self.seen.get(&key).is_some_and(|&(old, _)| old == revision) {
+                seen_deferred += 1;
                 return Attempt::Skip;
             }
             match relocate(&group.hosted) {
@@ -565,12 +567,16 @@ impl Refusals {
         }
         if !placed.is_empty() || driver_failures != 0 {
             self.page_quiet[sparse.page] = None;
-        } else if order_len != 0 && failures != 0 {
+        } else if order_len != 0 && (failures != 0 || (!deadline_hit && seen_deferred == 0)) {
             let quiet = self.page_quiet[sparse.page]
                 .get_or_insert_with(|| PageQuiet::for_sparse(sparse, order_len, digest));
-            quiet.cycle_tried = quiet.cycle_tried.saturating_add(failures as usize);
-            let finished_sweep =
-                quiet.cycled || quiet.cycle_tried >= order_len || (failures < COMPACT_MOST_REFUSED && !deadline_hit);
+            if failures != 0 {
+                quiet.cycle_tried = quiet.cycle_tried.saturating_add(failures as usize);
+            }
+            let finished_sweep = quiet.cycled
+                || failures == 0
+                || quiet.cycle_tried >= order_len
+                || (failures < COMPACT_MOST_REFUSED && !deadline_hit);
             if finished_sweep {
                 let shift = quiet.streak.min(COMPACT_QUIET_MAX_SHIFT);
                 let delay = COMPACT_QUIET_BASE.checked_shl(u32::from(shift)).unwrap_or(u64::MAX);
@@ -1049,6 +1055,43 @@ mod refusal_tests {
         assert_eq!(probe(&sparse, 6), [1, 2]);
         sparse.pressure.at_budget = true;
         assert_eq!(probe(&sparse, 7), [1, 2]);
+    }
+
+    #[test]
+    fn zero_attempt_sweep_backs_off_in_page_quiet_and_wakes_on_pressure_or_revision_change() {
+        let mut history = Refusals::default();
+        let mut sparse = snapshot(&[1, 2]);
+        let sources = [Hosted::for_compaction_test(1), Hosted::for_compaction_test(2)];
+        let mut calls = 0usize;
+        let mut run_skip = |sparse: &SparseHeaps, frame: u64| {
+            let before = calls;
+            let placed = history.place_limited(groups(&sources), sparse, frame, Limits::full(), |_| {
+                calls += 1;
+                Ok(Attempt::Skip)
+            });
+            assert!(placed.is_empty());
+            calls - before
+        };
+
+        // First full sweep skips all candidates (0 failures, 0 seen_deferred) and arms PageQuiet (16 frames).
+        assert_eq!(run_skip(&sparse, 0), 2);
+        for frame in 1..COMPACT_QUIET_BASE {
+            assert_eq!(run_skip(&sparse, frame), 0, "must stay quiet on frame {frame}");
+        }
+        // Frame 16 probes once, doubles cooldown to 32 frames (quiet through frame 47).
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE), 2);
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE + 1), 0);
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE + COMPACT_QUIET_BASE * 2 - 1), 0);
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE + COMPACT_QUIET_BASE * 2), 2);
+
+        // Raising pressure immediately clears PageQuiet so larger per-pass limits run right away.
+        sparse.pressure.over_target = true;
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE + COMPACT_QUIET_BASE * 2 + 1), 2);
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE + COMPACT_QUIET_BASE * 2 + 2), 0);
+
+        // Pool mutation (revision bump) also immediately wakes the quiet page.
+        sparse.revisions[0] += 1;
+        assert_eq!(run_skip(&sparse, COMPACT_QUIET_BASE + COMPACT_QUIET_BASE * 2 + 3), 2);
     }
 }
 
