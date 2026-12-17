@@ -149,8 +149,9 @@ mod writers;
 
 pub use draw::world_drawn_for;
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
-    on_every_report, on_failure, on_frame_thread, on_report, on_translator_thread, on_window_gone, on_window_input,
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, drain_sweep_dropper,
+    drain_sweep_dropper_timeout, mesh_shader_support, on_background_thread, on_every_report, on_failure,
+    on_frame_thread, on_report, on_translator_pcore, on_translator_thread, on_window_gone, on_window_input,
     require_gameplay_device, set_background_ecores, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;

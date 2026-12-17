@@ -495,6 +495,7 @@ mod tests {
         assert_eq!(target_of(SITE_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_POP_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
+        assert_eq!(target_of(SITE_LIGHT_VP), 0x0500_3EE0);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_5120), 0x050C_CB70);
         assert_eq!(target_of(SITE_LIGHT_47), 0x0036_9A50);
@@ -895,17 +896,30 @@ mod tests {
         }
     }
 
+    static LIGHT_SPLIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn fake_phase_with_this(dep_sem: usize, fn_ptr: usize, this_ptr: usize, phase_id: u32) -> Box<RagePhase> {
+        Box::new(RagePhase { dep_sem, fn_ptr, this_ptr, arg_u32: 3, phase_id, _pad: [0; 4] })
+    }
+
     fn fake_phase(dep_sem: usize, fn_ptr: usize, phase_id: u32) -> Box<RagePhase> {
-        Box::new(RagePhase { dep_sem, fn_ptr, this_ptr: 0x7700, arg_u32: 3, phase_id, _pad: [0; 4] })
+        fake_phase_with_this(dep_sem, fn_ptr, 0x7700, phase_id)
     }
 
     #[test]
     fn lighting_split_tracks_exact_source_instance_and_waits_for_drain() {
+        let _guard = LIGHT_SPLIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIGHT_IN_FLIGHT.store(0, Ordering::Release);
+        LIGHT_SRC_PHASE.store(0, Ordering::Release);
+        LIGHT_SRC_VP.store(0, Ordering::Release);
+
         let base = 0x10_0000_0000usize;
         let light_fn = base + 0x015B_4AA0;
+        let fake_light_this = [0x42u8; 0x780 + LIGHT_VIEWPORT_SIZE];
+        let fake_this_addr = fake_light_this.as_ptr() as usize;
         let others: Vec<_> = (0..3).map(|n| fake_phase(0, base + 0x100 * n, 40 + n as u32)).collect();
-        let first = fake_phase(0, light_fn, 1);
-        let dup = fake_phase(0, light_fn, 1);
+        let first = fake_phase_with_this(0, light_fn, fake_this_addr, 1);
+        let dup = fake_phase_with_this(0, light_fn, fake_this_addr, 1);
         let at = |p: &RagePhase| std::ptr::from_ref(p) as usize;
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
@@ -913,6 +927,7 @@ mod tests {
         assert_eq!(inject_lighting_split(list.addr(), base), (true, false, false));
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
+        assert_eq!(LIGHT_SRC_VP.load(Ordering::Acquire), fake_this_addr + 0x780);
         assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_A | LIGHT_PART_B);
         assert_eq!(phase_seed_kind(at(&first)), PhaseSeedKind::LightA);
         assert_eq!(phase_seed_kind(at(&dup)), PhaseSeedKind::Normal);
@@ -942,6 +957,40 @@ mod tests {
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert!(take_split_source(&LIGHT_SRC_PHASE, at(&first)));
         LIGHT_IN_FLIGHT.store(0, Ordering::Release);
+        LIGHT_SRC_VP.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn lighting_split_cancels_cleanly_when_viewport_is_unreadable() {
+        let _guard = LIGHT_SPLIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIGHT_IN_FLIGHT.store(0, Ordering::Release);
+        LIGHT_SRC_PHASE.store(0, Ordering::Release);
+        LIGHT_SRC_VP.store(0, Ordering::Release);
+
+        let base = 0x10_0000_0000usize;
+        let light_fn = base + 0x015B_4AA0;
+        let others: Vec<_> = (0..3).map(|n| fake_phase(0, base + 0x100 * n, 40 + n as u32)).collect();
+        let unreadable = fake_phase(0, light_fn, 1); // `this_ptr = 0x7700` is unreadable
+        let at = |p: &RagePhase| std::ptr::from_ref(p) as usize;
+        let ring = [at(&others[0]), at(&unreadable), at(&others[1]), at(&others[2])];
+
+        let list = FakeList::new(&ring);
+        assert_eq!(inject_lighting_split(list.addr(), base), (false, false, false));
+        assert_eq!(list.ring(), ring, "failed viewport snapshot must leave ring unmodified");
+        assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), 0, "claimed mask must be released");
+        assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), 0);
+        assert_eq!(LIGHT_SRC_VP.load(Ordering::Acquire), 0);
+
+        // A subsequent frame with a readable viewport splits normally.
+        let fake_light_this = [0x11u8; 0x780 + LIGHT_VIEWPORT_SIZE];
+        let readable = fake_phase_with_this(0, light_fn, fake_light_this.as_ptr() as usize, 1);
+        let ring_ok = [at(&others[0]), at(&readable), at(&others[1]), at(&others[2])];
+        let list_ok = FakeList::new(&ring_ok);
+        assert_eq!(inject_lighting_split(list_ok.addr(), base), (true, false, false));
+        assert_eq!(LIGHT_SRC_VP.load(Ordering::Acquire), fake_light_this.as_ptr() as usize + 0x780);
+        assert!(take_split_source(&LIGHT_SRC_PHASE, at(&readable)));
+        LIGHT_IN_FLIGHT.store(0, Ordering::Release);
+        LIGHT_SRC_VP.store(0, Ordering::Release);
     }
 
     #[test]
@@ -1123,6 +1172,115 @@ mod tests {
             gctx[0x1237C] = 2;
             clear_p11_rt_active_flag(base);
             assert_eq!(gctx[0x1237C], 2);
+        }
+    }
+
+    std::arch::global_asm!(
+        "
+        .globl larp_test_site_vp
+    larp_test_site_vp:
+        push rbx
+        push rsi
+        push rdi
+        sub rsp, 0xa0
+        mov rbx, rsp
+        mov rsi, rdx
+        mov [rsp + 0x98], rcx
+        call larp_light_vp
+        cmp rbx, rsp
+        jne 2f
+        mov rdx, [rsp + 0x98]
+        mov [rsi], rdx
+        add rsp, 0xa0
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+    2:
+        ud2
+        "
+    );
+
+    unsafe extern "C" {
+        fn larp_test_site_vp(orig_vp: usize, out_saved_slot: *mut usize) -> usize;
+    }
+
+    extern "system" fn fake_set_vp(vp: usize) -> usize {
+        vp
+    }
+
+    #[test]
+    fn light_vp_stub_isolates_split_roles_and_updates_caller_slot() {
+        let _guard = LIGHT_SPLIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIGHT_SRC_VP.store(0, Ordering::Release);
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+        LIGHT_SET_VP_TARGET.store(fake_set_vp as *const () as usize, Ordering::Release);
+        let mut orig = [0u8; LIGHT_VIEWPORT_SIZE];
+        for (i, b) in orig.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ 0xA5) as u8;
+        }
+        let orig_ptr = orig.as_ptr() as usize;
+
+        // Snapshot on the Render thread BEFORE any split worker executes.
+        // SAFETY: `orig` is `LIGHT_VIEWPORT_SIZE` readable bytes and no split worker is active.
+        assert!(unsafe { snapshot_light_viewports(orig_ptr) });
+
+        // Unsplit passthrough (`TLS_LIGHT_ROLE == 0`): keeps `orig_ptr` and caller slot intact.
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+        let mut saved_slot = 0usize;
+        // SAFETY: `orig` is `LIGHT_VIEWPORT_SIZE` bytes and `saved_slot` is writable.
+        let passed = unsafe { larp_test_site_vp(orig_ptr, &raw mut saved_slot) };
+        assert_eq!(passed, orig_ptr);
+        assert_eq!(saved_slot, orig_ptr);
+
+        // Mutate `orig` after the pre-wave snapshot (simulating a duplicate or
+        // undrained unsplit instance touching `this_ptr + 0x780`): split roles
+        // must never read `orig` and still see the exact pre-wave snapshot.
+        let snapshot_expected = orig;
+        orig[0] = 0x5A;
+
+        // Each split role `1..=4` gets its own 64-byte-aligned private copy, updates `[rsp+0x98]`,
+        // and mutating one role's copy never affects `orig` or any other role.
+        let mut role_ptrs = [0usize; LIGHT_VIEWPORT_SLOTS];
+        for role in 1..=(LIGHT_VIEWPORT_SLOTS as u8) {
+            TLS_LIGHT_ROLE.with(|c| c.set(role));
+            let mut slot = 0usize;
+            // SAFETY: as above.
+            let vp = unsafe { larp_test_site_vp(orig_ptr, &raw mut slot) };
+            assert_ne!(vp, orig_ptr);
+            assert_eq!(slot, vp, "caller [rsp + 0x98] must mirror role {role}'s private viewport");
+            assert_eq!(vp % 64, 0, "private viewport must stay 64-byte aligned for SIMD");
+            // SAFETY: `vp` points to `LIGHT_VIEWPORTS[role - 1]` (`LIGHT_VIEWPORT_SIZE` bytes).
+            let copied = unsafe { std::slice::from_raw_parts(vp as *const u8, LIGHT_VIEWPORT_SIZE) };
+            assert_eq!(copied, &snapshot_expected[..]);
+            // SAFETY: exclusive test access to `LIGHT_VIEWPORTS[role - 1]`.
+            unsafe { *(vp as *mut u8) = role };
+            role_ptrs[(role - 1) as usize] = vp;
+        }
+
+        // A mismatched `orig_vp` must not receive another `this_ptr`'s snapshot.
+        let mut other = [0x33u8; LIGHT_VIEWPORT_SIZE];
+        let other_ptr = other.as_mut_ptr() as usize;
+        TLS_LIGHT_ROLE.with(|c| c.set(1));
+        let mut other_slot = 0usize;
+        // SAFETY: `other` is `LIGHT_VIEWPORT_SIZE` bytes and `other_slot` is writable.
+        let other_passed = unsafe { larp_test_site_vp(other_ptr, &raw mut other_slot) };
+        assert_eq!(other_passed, other_ptr);
+        assert_eq!(other_slot, other_ptr);
+
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+        LIGHT_SRC_VP.store(0, Ordering::Release);
+
+        assert_eq!(orig[0], 0x5A);
+        for i in 0..LIGHT_VIEWPORT_SLOTS {
+            // SAFETY: `role_ptrs[i]` is `LIGHT_VIEWPORTS[i]`.
+            assert_eq!(unsafe { *(role_ptrs[i] as *const u8) }, (i + 1) as u8);
+            for j in (i + 1)..LIGHT_VIEWPORT_SLOTS {
+                assert!(
+                    role_ptrs[i].abs_diff(role_ptrs[j]) >= LIGHT_VIEWPORT_SIZE,
+                    "role viewports {i} and {j} overlap",
+                );
+            }
         }
     }
 }
@@ -1571,6 +1729,7 @@ const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
     },
 ];
 
+const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x015B_4B3A, expected: [0xE8, 0xA1, 0xF3, 0xA4, 0x03] };
 const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x015B_4B71, expected: [0xE8, 0xDA, 0x4E, 0xDB, 0xFE] };
 const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x015B_5120, expected: [0xE8, 0x4B, 0x7A, 0xB1, 0x03] };
 const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x015B_58AE, expected: [0xE8, 0x9D, 0x41, 0xDB, 0xFE] };
@@ -1580,8 +1739,14 @@ const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva:
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
-const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
+const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 3] = [
     ByteCheck { name: "lighting body", rva: 0x015B_4AB0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
+    // `lea rcx, [rbx + 0x780]; mov qword ptr [rsp + 0x98], rcx` immediately before `SITE_LIGHT_VP` (`0x15b4b3a`).
+    ByteCheck {
+        name: "lighting prolog vp",
+        rva: 0x015B_4B2B,
+        expected: &[0x48, 0x8D, 0x8B, 0x80, 0x07, 0x00, 0x00, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00],
+    },
     ByteCheck { name: "lighting epilog", rva: 0x015B_6D84, expected: &[0xE8, 0xF7, 0x65, 0xA7, 0x00, 0xE8, 0xD2, 0xD3, 0xA4, 0x03] },
 ];
 /// `0x15b5c3c`: `mov eax, [rip + 0x5852eea]` (strict), then the title's TLS
@@ -1741,7 +1906,13 @@ const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x012
 const P11_TARGET_CHECKS: [ByteCheck; 4] = [
     ByteCheck { name: "p11 body", rva: 0x0125_8AE0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
     ByteCheck { name: "p11 0x6d target", rva: 0x0125_90B2, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
-    ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
+    // `0x1259370: call 0x200f610` (clears `tls[0x12b8]`, `tls[0x972]`, `0x9c3b750[worker]`,
+    // and flushes `0x1405f0` batch state) immediately followed by epilog `0x1259375`.
+    ByteCheck {
+        name: "p11 cleanup and epilog",
+        rva: 0x0125_9370,
+        expected: &[0xE8, 0x9B, 0x62, 0xDB, 0x00, 0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F],
+    },
     // `EndRenderTargets` (`0x4addf0`): clears `byte [rcx + 0x1237c]` from 1 to 0, replicated in `on_p11_at_6d`.
     ByteCheck {
         name: "p11 end_rt",
@@ -2638,8 +2809,9 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
-// Mirror mitigation from @HombaGay420 #2751. Related investigations by
-// @iPixzl #3186, @uttogg #3051 and @lixonik #2784. Cause still unconfirmed.
+// Mirror mitigation from @HombaGay420 #2751. Keep opt-in by default until
+// paired visual + mirror verification confirms `SITE_LIGHT_VP` (`#3051`) and
+// P11 `0x1259370` cleanup hold on live hardware (see AGENTS.md).
 fn parse_split_opt_in(value: Option<&str>) -> bool {
     value.is_some_and(|v| ["1", "true", "on", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
@@ -2805,6 +2977,56 @@ static PART_B_PHASE: StaticPhase = StaticPhase::new(1);
 static PART_C_PHASE: StaticPhase = StaticPhase::new(1);
 static P11_B_PHASE: StaticPhase = StaticPhase::new(0x0B);
 
+/// Size of the title's `grcViewport` struct (`this_ptr + 0x780` in Lighting,
+/// copied verbatim by the title and `slot_viewports()` with no self-pointers).
+const LIGHT_VIEWPORT_SIZE: usize = 0x730;
+/// One private `grcViewport` copy per Lighting split role (`1 = A/A1`, `2 = B`,
+/// `3 = C`, `4 = A2`), 64-byte aligned so each slot satisfies 16-byte SIMD
+/// loads (`vmovaps`) and occupies disjoint cache lines.
+const LIGHT_VIEWPORT_SLOTS: usize = 4;
+
+#[repr(C, align(64))]
+struct StaticViewport(UnsafeCell<[u8; LIGHT_VIEWPORT_SIZE]>);
+
+// SAFETY: Slot `role - 1` is written and mutated exclusively by the single
+// worker running Lighting split `role` (`1..=4`) during the active frame.
+// `claim_split_set` / `release_split_part` on `LIGHT_IN_FLIGHT` guarantees all
+// roles finish (`0x15b6d84` -> `0x202d380` -> `0x5003f30(NULL)` clearing
+// `tls[0x12b8]`) before the next frame can claim a new split set.
+unsafe impl Sync for StaticViewport {}
+
+static LIGHT_VIEWPORTS: [StaticViewport; LIGHT_VIEWPORT_SLOTS] =
+    [const { StaticViewport(UnsafeCell::new([0u8; LIGHT_VIEWPORT_SIZE])) }; LIGHT_VIEWPORT_SLOTS];
+/// Source `this_ptr + 0x780` viewport address snapshotted into `LIGHT_VIEWPORTS`
+/// on the single Render thread before waking workers for the active split set.
+static LIGHT_SRC_VP: AtomicUsize = AtomicUsize::new(0);
+
+/// Snapshots `src_vp` (`this_ptr + 0x780`, `LIGHT_VIEWPORT_SIZE` bytes) into all
+/// `LIGHT_VIEWPORT_SLOTS` private aligned buffers on the Render thread BEFORE
+/// waking workers for the split wave, so split workers never read `src_vp`
+/// concurrently with any duplicate or undrained unsplit instance.
+///
+/// # Safety
+/// Must only be called on the Render thread after `claim_split_set` succeeded
+/// for `LIGHT_IN_FLIGHT` (no split worker is executing or accessing `LIGHT_VIEWPORTS`).
+unsafe fn snapshot_light_viewports(src_vp: usize) -> bool {
+    if src_vp == 0 || !is_readable_range(src_vp, LIGHT_VIEWPORT_SIZE) {
+        LIGHT_SRC_VP.store(0, Ordering::Release);
+        return false;
+    }
+    for slot in &LIGHT_VIEWPORTS {
+        let dst = slot.0.get().cast::<u8>();
+        // SAFETY: `is_readable_range` verified `src_vp..src_vp + LIGHT_VIEWPORT_SIZE`
+        // is committed and readable; `claim_split_set` grants exclusive access to
+        // every `LIGHT_VIEWPORTS` slot before the wave starts.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_vp as *const u8, dst, LIGHT_VIEWPORT_SIZE);
+        }
+    }
+    LIGHT_SRC_VP.store(src_vp, Ordering::Release);
+    true
+}
+
 /// The exact title `RagePhase` split this frame (Part A / A1 of lighting, Part
 /// A of `phase=11`); 0 when none is pending. Set at injection, taken by the
 /// worker that starts it (`take_split_source`), so a second instance of the
@@ -2891,6 +3113,8 @@ static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static LIGHT_SET_VP_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
@@ -3232,6 +3456,11 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         let src_phase = entries.add((read_idx + 1 + lj) % 128).read();
         let src_this = ((src_phase + 0x10) as *const usize).read();
         let src_arg = ((src_phase + 0x18) as *const u32).read();
+        let src_vp = src_this.checked_add(0x780).unwrap_or(0);
+        if !snapshot_light_viewports(src_vp) {
+            release_split_part(&LIGHT_IN_FLIGHT, mask);
+            return (false, false, false);
+        }
 
         LIGHT_TIER.store(if want_4way { 4 } else if want_3way { 3 } else { 2 }, Ordering::Relaxed);
         light_sync_reset();
@@ -3439,6 +3668,27 @@ unsafe fn clear_p11_rt_active_flag(gctx: usize) {
     }
 }
 
+/// Called by `larp_light_vp` (`0x15b4b3a: call 0x5003ee0`, right after
+/// `lea rcx, [rbx + 0x780]; mov [rsp + 0x98], rcx`).
+///
+/// Lighting (`0x15b4ab0`) holds only one `grcViewport` (`0x730` bytes) at
+/// `this_ptr + 0x780`, which every split part mutates in place via
+/// `tls[0x12b8]` (`SetWorldMtx`, TAA jitter zero/restore + projection
+/// recompute, clip planes). Returns this role's pre-snapshotted private copy
+/// (copied on the Render thread in `inject_lighting_split` before wave dispatch)
+/// without reading `orig_vp` on worker threads, or 0 on unsplit passthrough /
+/// source mismatch.
+extern "C" fn on_light_vp(orig_vp: usize) -> usize {
+    let role = TLS_LIGHT_ROLE.with(Cell::get);
+    if orig_vp == 0 || role == 0 || usize::from(role) > LIGHT_VIEWPORT_SLOTS {
+        return 0;
+    }
+    if LIGHT_SRC_VP.load(Ordering::Acquire) != orig_vp {
+        return 0;
+    }
+    LIGHT_VIEWPORTS[(role - 1) as usize].0.get() as usize
+}
+
 /// Called by `larp_light_at_3f` (`0x15b4b71`). For Part A2 (`role == 4`),
 /// Part B (`role == 2`), or Part C (`role == 3`), binds the pure per-thread
 /// `gctx` deferred lighting globals (zero draws), writes the exact `rdi`
@@ -3563,16 +3813,20 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
 
 /// Called by `larp_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
 /// For P11 Part A (`role == 1`), closes the render-target active flag set at
-/// `0x1258f70` (`EndRenderTargets`, `0x4addf0`) and returns Epilog (`0x1259375`).
+/// `0x1258f70` (`EndRenderTargets`, `0x4addf0`) and returns `0x1259370`
+/// (`call 0x200f610` + Epilog `0x1259375`) so `tls[0x12b8]`, `tls[0x972]`,
+/// `0x9c3b750[worker]`, and `0x1405f0` batch state are cleaned up without
+/// running Part B's `0x35984b0`.
 extern "C" fn on_p11_at_6d() -> usize {
     if TLS_P11_ROLE.with(Cell::get) == 1 {
-        // SAFETY: P11 Part A runs on a subrender worker with live TLS and `gctx`.
+        // SAFETY: P11 Part A runs on a subrender worker with live TLS and `gctx`;
+        // `0x4addf0` and `0x1259370` are byte-verified in `P11_TARGET_CHECKS`.
         unsafe {
             let tls = read_tls_base();
             let gctx = *((tls + 0x12A8) as *const usize);
             clear_p11_rt_active_flag(gctx);
         }
-        return LPT_BASE.load(Ordering::Relaxed) + 0x0125_9375;
+        return LPT_BASE.load(Ordering::Relaxed) + 0x0125_9370;
     }
     0
 }
@@ -3646,6 +3900,7 @@ extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
 }
 
 unsafe extern "C" {
+    fn larp_light_vp();
     fn larp_light_at_3f();
     fn larp_light_at_5120();
     fn larp_light_at_49();
@@ -3654,6 +3909,13 @@ unsafe extern "C" {
     fn larp_p11_at_6d();
 }
 
+// `larp_light_vp` is entered by a `call` written over `0x15b4b3a: call 0x5003ee0`
+// (`SiteHook::Call`), so `[rsp + 0x00]` is the return address `0x15b4b3f` and
+// `[rsp + 0xa0]` is Lighting's saved viewport slot `[rsp + 0x98]`. When a split
+// role is active, it swaps both `rcx` and `[rsp + 0xa0]` to that role's private
+// `grcViewport` copy and tail-jumps to `0x5003ee0`, keeping the call/ret pair
+// (and CET shadow stack) balanced.
+//
 // The six split stubs are entered by a `jmp` written over a title `call`
 // (`install_sites`, `SiteHook::Jump`), so no return address is pushed on
 // either the stack or a CET shadow stack. Each stub keeps the call's
@@ -3669,6 +3931,20 @@ unsafe extern "C" {
 // and `sub rsp, 0x60` reserves the 32-byte shadow space plus xmm0..xmm3.
 std::arch::global_asm!(
     "
+    .globl larp_light_vp
+larp_light_vp:
+    push rcx
+    sub rsp, 0x20
+    call {on_vp}
+    add rsp, 0x20
+    pop rcx
+    test rax, rax
+    jz 1f
+    mov rcx, rax
+    mov [rsp + 0xa0], rax
+1:
+    jmp qword ptr [rip + {set_vp_target}]
+
     .globl larp_light_at_3f
 larp_light_at_3f:
     push rcx
@@ -3842,12 +4118,14 @@ larp_p11_at_6d:
 1:
     jmp rax
     ",
+    on_vp = sym on_light_vp,
     on_3f = sym on_light_at_3f,
     on_5120 = sym on_light_at_5120,
     on_49 = sym on_light_at_49,
     on_63b4 = sym on_light_at_63b4,
     on_p11_58 = sym on_p11_at_58,
     on_p11_6d = sym on_p11_at_6d,
+    set_vp_target = sym LIGHT_SET_VP_TARGET,
     marker_target = sym LIGHT_MARKER_TARGET,
     target_5120 = sym LIGHT_5120_TARGET,
     target_63b4 = sym LIGHT_63B4_TARGET,
@@ -4187,6 +4465,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         }
         None => false,
     };
+    LIGHT_SET_VP_TARGET.store(base + 0x0500_3EE0, Ordering::Release);
     LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
     LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
@@ -4277,6 +4556,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                     install_sites(
                         base,
                         &[
+                            (SITE_LIGHT_VP, call(larp_light_vp as *const () as usize)),
                             (SITE_LIGHT_3F, jump(larp_light_at_3f as *const () as usize)),
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),

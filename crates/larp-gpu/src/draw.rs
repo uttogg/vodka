@@ -740,6 +740,11 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Bit 0: at least one vertex entry in `input_copies` has `has_uploaded()`.
+    /// Bit 1: at least one index entry in `input_copies` has `has_uploaded()`.
+    /// Lets release draws skip scanning `input_copies` when all inputs are
+    /// non-uploaded shadows (`Shadow::has_uploaded()` is immutable).
+    input_uploaded_mask: u8,
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
@@ -1748,7 +1753,7 @@ impl PendingStage {
 const PROMOTED_STAGE_SETS: usize = 64;
 const PROMOTED_STAGE_WAYS: usize = 2;
 pub(crate) const PROMOTED_STAGE_MAX_TABLES: usize = 4;
-const PROMOTED_STAGE_MAX_ARGS: usize = 24;
+pub(crate) const PROMOTED_STAGE_MAX_ARGS: usize = 24;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromotedStageEpoch {
@@ -2473,6 +2478,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.input_uploaded_mask = 0;
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -5271,6 +5277,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            input_uploaded_mask,
             rect_indirect_cache,
             fed_held,
             kept_list,
@@ -5382,6 +5389,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        *input_uploaded_mask = 0;
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
         *kept_list = 0;
@@ -6290,10 +6298,21 @@ impl State {
         // What stands: its copies' use noted. In release builds, non-uploaded
         // copies already had `used_again()` stamped for `at.2` (this frame) on
         // the draw that recorded them and have no open write lock to track.
-        for (index, shadow, address, len) in &self.input_copies {
-            let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
-                shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+        #[cfg(debug_assertions)]
+        {
+            let expected = self.input_copies.iter().fold(0u8, |mask, (is_idx, shadow, _, _)| {
+                if shadow.has_uploaded() { mask | (1u8 << u8::from(*is_idx)) } else { mask }
+            });
+            debug_assert_eq!(self.input_uploaded_mask, expected);
+        }
+        let standing_uploaded = (vertex_stands && (self.input_uploaded_mask & 1 != 0))
+            || (indexed && index_stands && (self.input_uploaded_mask & 2 != 0));
+        if cfg!(feature = "diagnostics") || standing_uploaded {
+            for (index, shadow, address, len) in &self.input_copies {
+                let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
+                if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
+                    shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -6301,38 +6320,49 @@ impl State {
         if !vertex_stands {
             self.input_vertex = None;
             self.input_copies.retain(|c| c.0);
+            self.input_uploaded_mask &= !1;
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
+            if slots != 0 {
+                let count = (32 - slots.leading_zeros()) as usize;
+                let mut views_small = [D3D12_VERTEX_BUFFER_VIEW::default(); 4];
+                let mut views_large;
+                let views: &mut [D3D12_VERTEX_BUFFER_VIEW] = if count <= 4 {
+                    &mut views_small[..count]
+                } else {
+                    views_large = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+                    &mut views_large[..count]
+                };
+                let mut rem = slots;
+                while rem != 0 {
+                    let slot = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let v = self.vertex[slot];
+                    if v.address == 0 || v.size == 0 {
+                        continue;
+                    }
+                    let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
+                        return false;
+                    };
+                    let Some(shadow) = shadow.cloned() else {
+                        whole = false;
+                        continue;
+                    };
+                    shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                    views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v.size,
+                        StrideInBytes: v.stride,
+                    };
+                    if shadow.has_uploaded() {
+                        self.input_uploaded_mask |= 1;
+                    }
+                    self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
                 }
-                count = slot + 1;
-                if v.address == 0 || v.size == 0 {
-                    continue;
-                }
-                let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
-                    return false;
-                };
-                let Some(shadow) = shadow.cloned() else {
-                    whole = false;
-                    continue;
-                };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
-                    StrideInBytes: v.stride,
-                };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
-            }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe {
+                    l.IASetVertexBuffers(0, Some(views));
                 }
             }
             if whole {
@@ -6342,6 +6372,7 @@ impl State {
         if !index_stands {
             self.input_index = None;
             self.input_copies.retain(|c| !c.0);
+            self.input_uploaded_mask &= !2;
             let v = self.index;
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
@@ -6354,6 +6385,9 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if shadow.has_uploaded() {
+                self.input_uploaded_mask |= 2;
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -6542,18 +6576,12 @@ impl State {
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
+        // across all stages (VS/MS + PS) using flags precomputed in `HostPipeline::new`.
+        let stage_flags = p.stage_flags;
+        let any_lists = stage_flags & crate::pipeline::host::STAGE_ANY_LISTS != 0;
+        let any_promoted_srvs = stage_flags & crate::pipeline::host::STAGE_ANY_PROMOTED_SRVS != 0;
+        let any_promoted_views = stage_flags & crate::pipeline::host::STAGE_ANY_PROMOTED_VIEWS != 0;
+        let any_promoted_cbvs = stage_flags & crate::pipeline::host::STAGE_ANY_PROMOTED_CBVS != 0;
         let list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,
@@ -6608,7 +6636,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled();
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -6680,20 +6708,14 @@ impl State {
             } else {
                 None
             };
-            self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
-            let has_promoted_views = !stage.promoted_table_srvs.is_empty()
-                || stage.promoted_bundle.is_some()
-                || !stage.promoted_table_uavs.is_empty()
-                || stage.promoted_uav_bundle.is_some();
-            let promoted_read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
-            let promoted_total_args = stage.promoted_srvs.len()
-                + stage.promoted_table_srvs.len()
-                + usize::from(stage.promoted_bundle.is_some())
-                + stage.promoted_cbvs.len();
+            if stage_idx > 0 || plan.lists || plan.memory {
+                self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
+            } else {
+                debug_assert_eq!(epochs(), sent_epochs);
+            }
+            let has_promoted_views = p.stage_has_promoted_views(stage_idx);
             let stage_cache_eligible = promoted_cache_on
-                && promoted_read_only
-                && promoted_total_args > 0
-                && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
+                && p.stage_cache_static_eligible(stage_idx)
                 && (!has_promoted_views || list_ctx.is_some());
             let stage_ptr = std::ptr::from_ref(stage) as usize;
             let mut promoted_srv_shifts = 0u32;

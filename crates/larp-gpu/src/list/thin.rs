@@ -995,8 +995,30 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     unsafe { SetThreadPriority(target, level) != 0 }
 }
 
+#[cfg(windows)]
+fn set_thread_pcore_os(handle: usize, is_self: bool, prefer_pcores: bool) -> bool {
+    let target = if handle != 0 {
+        handle
+    } else if is_self {
+        0
+    } else {
+        return false;
+    };
+    crate::host::translator_pcore(target, prefer_pcores)
+}
+
+#[inline]
+fn should_apply_pcore_boost(cores: ThinCoresMode, prio: PriorityMode) -> bool {
+    cores == ThinCoresMode::All && prio == PriorityMode::Demand
+}
+
 #[cfg(not(windows))]
 fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn set_thread_pcore_os(_handle: usize, _is_self: bool, _prefer_pcores: bool) -> bool {
     false
 }
 
@@ -1004,20 +1026,34 @@ pub(crate) struct WorkerRegistration<'a>(&'a WorkerSlot);
 
 impl Drop for WorkerRegistration<'_> {
     fn drop(&mut self) {
-        // Serialize removal with external SetThreadPriority calls. No stale
-        // waiter can reach a closed (possibly recycled) handle.
-        let handle = std::mem::take(&mut held(&self.0.ctrl).handle);
+        // Serialize removal with external SetThreadPriority/CpuSet calls. No
+        // stale waiter can reach a closed (possibly recycled) handle.
+        let (handle, was_pcore) = {
+            let mut ctrl = held(&self.0.ctrl);
+            let h = std::mem::take(&mut ctrl.handle);
+            ctrl.boosted = false;
+            self.0.boosted.store(false, Release);
+            let p = std::mem::take(&mut ctrl.pcore_preferred);
+            self.0.pcore_preferred.store(false, Release);
+            (h, p)
+        };
         #[cfg(windows)]
         if handle != 0 {
+            if was_pcore {
+                let _ = crate::host::translator_pcore(handle, false);
+            }
             // SAFETY: this is the unique duplicate removed from the slot.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
         }
+        #[cfg(not(windows))]
+        let _ = (handle, was_pcore);
     }
 }
 
 struct WorkerCtrl {
     handle: usize,
     boosted: bool,
+    pcore_preferred: bool,
 }
 
 /// Per-worker priority-inheritance slot.
@@ -1030,6 +1066,7 @@ struct WorkerCtrl {
 pub(crate) struct WorkerSlot {
     epoch: AtomicU64,
     boosted: AtomicBool,
+    pcore_preferred: AtomicBool,
     ctrl: Mutex<WorkerCtrl>,
 }
 
@@ -1038,7 +1075,8 @@ impl WorkerSlot {
         Self {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
-            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
+            pcore_preferred: AtomicBool::new(false),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, pcore_preferred: false }),
         }
     }
 
@@ -1054,6 +1092,16 @@ impl WorkerSlot {
         // After end_recording(), even the gate before dropping READY must
         // participate in the booster's SeqCst ordering.
         self.boosted.load(SeqCst)
+    }
+
+    #[inline]
+    pub(crate) fn is_pcore_preferred(&self) -> bool {
+        self.pcore_preferred.load(SeqCst)
+    }
+
+    #[inline]
+    fn needs_restore(&self) -> bool {
+        self.is_boosted() || self.is_pcore_preferred()
     }
 
     // A requested compile starts at NORMAL. An earlier waiter may already
@@ -1074,10 +1122,17 @@ impl WorkerSlot {
     }
 
     fn boost_if_epoch(&self, ep: u64, is_self: bool, blocked: bool) -> bool {
-        self.boost_if_epoch_with(ep, is_self, |handle, own, above| {
-            let limit = boost_limit(stream_pressure(), blocked);
-            reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, above))
-        })
+        let apply_pcore = should_apply_pcore_boost(core_mode(), priority_mode());
+        self.boost_if_epoch_inner(
+            ep,
+            is_self,
+            |handle, own, above| {
+                let limit = boost_limit(stream_pressure(), blocked);
+                reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, above))
+            },
+            apply_pcore,
+            set_thread_pcore_os,
+        )
     }
 
     pub(crate) fn boost_if_epoch_with(
@@ -1085,6 +1140,17 @@ impl WorkerSlot {
         ep: u64,
         is_self: bool,
         set_prio: impl FnOnce(usize, bool, bool) -> bool,
+    ) -> bool {
+        self.boost_if_epoch_inner(ep, is_self, set_prio, false, |_, _, _| false)
+    }
+
+    fn boost_if_epoch_inner(
+        &self,
+        ep: u64,
+        is_self: bool,
+        set_prio: impl FnOnce(usize, bool, bool) -> bool,
+        apply_pcore: bool,
+        mut set_pcore: impl FnMut(usize, bool, bool) -> bool,
     ) -> bool {
         if ep & 1 == 0 || self.epoch.load(Acquire) != ep || self.boosted.load(Acquire) {
             return false;
@@ -1103,6 +1169,10 @@ impl WorkerSlot {
         }
         if set_prio(ctrl.handle, is_self, true) {
             ctrl.boosted = true;
+            if apply_pcore && !ctrl.pcore_preferred && set_pcore(ctrl.handle, is_self, true) {
+                ctrl.pcore_preferred = true;
+                self.pcore_preferred.store(true, SeqCst);
+            }
             true
         } else {
             self.boosted.store(false, Release);
@@ -1111,21 +1181,60 @@ impl WorkerSlot {
     }
 
     fn ensure_normal(&self) -> bool {
-        self.ensure_normal_with(|handle, own, above| {
+        let prio_restored = self.ensure_normal_with(|handle, own, above| {
             if !set_thread_priority_os(handle, own, above) {
                 return false;
             }
             BOOSTED_WORKERS.fetch_sub(1, AcqRel);
             true
-        })
+        });
+        let pcore_cleared = self.clear_pcore();
+        prio_restored || pcore_cleared
     }
 
-    fn demote_excess(&self, count: &AtomicUsize, limit: usize, set_prio: impl FnMut(usize, bool, bool) -> bool) {
+    fn clear_pcore(&self) -> bool {
+        self.clear_pcore_with(set_thread_pcore_os)
+    }
+
+    pub(crate) fn clear_pcore_with(&self, mut set_pcore: impl FnMut(usize, bool, bool) -> bool) -> bool {
+        if !self.is_pcore_preferred() {
+            return false;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if !ctrl.pcore_preferred || ctrl.boosted {
+            if !ctrl.pcore_preferred {
+                self.pcore_preferred.store(false, Release);
+            }
+            return false;
+        }
+        // Only this worker clears its own CpuSet preference. A zero handle selects
+        // GetCurrentThread, also used directly when handle duplication failed.
+        let cleared =
+            set_pcore(ctrl.handle, true, false) || (ctrl.handle != 0 && set_pcore(0, true, false));
+        if !cleared {
+            drop(ctrl);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("could not clear worker P-core CpuSet preference")
+            });
+            return false;
+        }
+        ctrl.pcore_preferred = false;
+        self.pcore_preferred.store(false, Release);
+        true
+    }
+
+    fn demote_excess(&self, count: &AtomicUsize, limit: usize, set_prio: impl FnMut(usize, bool, bool) -> bool) -> bool {
         // Claim the reduction before entering the OS. A failed restore still
         // owns its boost, including when both handle attempts failed.
-        if claim_excess(count, limit) && !self.ensure_normal_with(set_prio) {
-            count.fetch_add(1, AcqRel);
+        if !claim_excess(count, limit) {
+            return false;
         }
+        if !self.ensure_normal_with(set_prio) {
+            count.fetch_add(1, AcqRel);
+            return false;
+        }
+        true
     }
 
     pub(crate) fn ensure_normal_with(&self, mut set_prio: impl FnMut(usize, bool, bool) -> bool) -> bool {
@@ -1693,10 +1802,16 @@ impl Recording {
                         slot.ensure_normal();
                     } else {
                         let limit = boost_limit(stream_pressure(), waiting);
-                        slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
+                        if slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os) {
+                            slot.clear_pcore();
+                        }
                     }
                 } else if mode == PriorityMode::AboveNormal || waiting || required && SUBMITTING.load(Acquire) != 0 {
-                    slot.boost_if_epoch(ep, true, waiting);
+                    if !slot.boost_if_epoch(ep, true, waiting) && slot.is_pcore_preferred() {
+                        slot.clear_pcore();
+                    }
+                } else if slot.is_pcore_preferred() {
+                    slot.clear_pcore();
                 }
             }
             // (A global table is read under [`reading`], at each draw.)
@@ -1935,7 +2050,7 @@ fn start() {
                         }
                         // Only a worker about to park must restore unconditionally.
                         // Recheck READY after the OS call, even if it failed.
-                        if !tried_restore && prio_mode.peak_priority() > 0 && WORKER_SLOTS[slot].is_boosted() {
+                        if !tried_restore && prio_mode.peak_priority() > 0 && WORKER_SLOTS[slot].needs_restore() {
                             drop(ready);
                             WORKER_SLOTS[slot].ensure_normal();
                             tried_restore = true;
@@ -1955,7 +2070,7 @@ fn start() {
                 };
                 loop {
                     if prio_mode == PriorityMode::Demand
-                        && WORKER_SLOTS[slot].is_boosted()
+                        && WORKER_SLOTS[slot].needs_restore()
                         && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
                     {
                         WORKER_SLOTS[slot].ensure_normal();
@@ -4262,8 +4377,78 @@ mod scheduler_tests {
         assert_eq!(ThinCoresMode::resolve(Some("ecores"), 6, 8), ThinCoresMode::Ecores);
         assert_eq!(threads_for_mode(None, ThinCoresMode::Ecores, 6, 6, 14, 8, 14), 8);
         assert_eq!(ThinCoresMode::resolve(Some("ecores"), 12, 8), ThinCoresMode::Ecores);
+        assert!(super::should_apply_pcore_boost(ThinCoresMode::All, PriorityMode::Demand));
+        assert!(!super::should_apply_pcore_boost(ThinCoresMode::All, PriorityMode::AboveNormal));
+        assert!(!super::should_apply_pcore_boost(ThinCoresMode::All, PriorityMode::Normal));
+        assert!(!super::should_apply_pcore_boost(ThinCoresMode::Fast, PriorityMode::Demand));
+        assert!(!super::should_apply_pcore_boost(ThinCoresMode::Ecores, PriorityMode::Demand));
         assert_eq!(ThinCoresMode::resolve(Some("ecores"), 12, 0), ThinCoresMode::All);
         assert_eq!(threads_for_mode(Some(4), ThinCoresMode::Ecores, 6, 6, 14, 8, 14), 4);
+    }
+
+    #[test]
+    fn worker_pcore_preference_tracks_clear_failures_independently_and_respects_reboost() {
+        let slot = WorkerSlot::new();
+        held(&slot.ctrl).handle = 0x1234;
+
+        let ep1 = slot.begin_recording();
+        let mut set_calls = Vec::new();
+        assert!(slot.boost_if_epoch_inner(
+            ep1,
+            false,
+            |_, _, _| true,
+            true,
+            |handle, is_self, prefer| {
+                set_calls.push((handle, is_self, prefer));
+                true
+            },
+        ));
+        assert_eq!(set_calls, [(0x1234, false, true)]);
+        assert!(slot.is_boosted());
+        assert!(slot.is_pcore_preferred());
+        assert!(slot.needs_restore());
+
+        // Priority drops to NORMAL, but CpuSet clear fails on both handles:
+        // pcore_preferred must stay recorded so the worker keeps retrying.
+        slot.end_recording();
+        assert!(slot.ensure_normal_with(|_, _, _| true));
+        assert!(!slot.is_boosted());
+        assert!(slot.is_pcore_preferred());
+        assert!(slot.needs_restore());
+
+        let mut failed_clears = Vec::new();
+        assert!(!slot.clear_pcore_with(|handle, is_self, prefer| {
+            failed_clears.push((handle, is_self, prefer));
+            false
+        }));
+        assert_eq!(failed_clears, [(0x1234, true, false), (0, true, false)]);
+        assert!(slot.is_pcore_preferred());
+        assert!(slot.needs_restore());
+
+        // A concurrent re-boost reuses the active P-core preference and prevents
+        // any trailing clear_pcore call from stripping an active boost.
+        let ep2 = slot.begin_recording();
+        assert!(slot.boost_if_epoch_inner(
+            ep2,
+            true,
+            |_, _, _| true,
+            true,
+            |_, _, _| panic!("already pcore_preferred; should not re-issue OS set"),
+        ));
+        assert!(!slot.clear_pcore_with(|_, _, _| panic!("must not clear CpuSets while boosted")));
+        assert!(slot.is_pcore_preferred());
+
+        // Once demoted again, clear_pcore falls back to handle 0 and succeeds.
+        slot.end_recording();
+        assert!(slot.ensure_normal_with(|_, _, _| true));
+        let mut retry_clears = Vec::new();
+        assert!(slot.clear_pcore_with(|handle, is_self, prefer| {
+            retry_clears.push((handle, is_self, prefer));
+            handle == 0 && is_self
+        }));
+        assert_eq!(retry_clears, [(0x1234, true, false), (0, true, false)]);
+        assert!(!slot.is_pcore_preferred());
+        assert!(!slot.needs_restore());
     }
 }
 

@@ -860,19 +860,22 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// Releases idle upload arenas of the feed and of its shards ([`shards`]).
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
+        Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
     };
     for shard in shards() {
         if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
+            released.extend(shard.staging.trim(finished, now));
         }
     }
     if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
+        released.extend(sc.staging.trim(finished, now));
     }
-    if released != 0 {
-        tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        let send = crate::host::SendResources(released);
+        let bytes = send.total_bytes();
+        crate::host::drop_off_submit(send, bytes);
     }
 }
 

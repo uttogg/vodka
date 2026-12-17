@@ -232,8 +232,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     tracing::info!(routines = suspend.len(), "title: suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
+    let deadline = std::time::Instant::now() + SUSPEND_DEADLINE;
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
+    let finish = move |how: &str, drain_deadline: Option<std::time::Instant>| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
@@ -242,7 +243,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
             drain_saves();
             then();
         }
-        end();
+        end(drain_deadline);
     };
     let late = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
@@ -253,11 +254,11 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         for (_, routine, context) in suspend {
             routine(1, context as *mut c_void);
         }
-        finish("suspended");
+        finish("suspended", Some(deadline));
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
+        late("did not finish suspending in time", None);
     });
 }
 
@@ -317,12 +318,15 @@ pub fn wait_for_previous() {
     }
 }
 
-fn end() {
+fn end(drain_deadline: Option<std::time::Instant>) {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);
+    let remaining = drain_deadline
+        .map_or(Duration::ZERO, |d| d.saturating_duration_since(std::time::Instant::now()));
+    let _ = larp_gpu::drain_sweep_dropper_timeout(remaining);
     larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

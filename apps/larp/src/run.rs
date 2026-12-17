@@ -365,6 +365,7 @@ pub fn run(
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
     larp_gpu::dlss::nr::clean_exit(code);
+    larp_gpu::drain_sweep_dropper();
     println!("title exited with {code}");
     Ok(())
 }

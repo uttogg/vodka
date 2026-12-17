@@ -939,6 +939,12 @@ pub(crate) struct BuiltPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
 }
 
+/// Bitflags precomputed once per [`HostPipeline`] for [`crate::draw::State::prepare_with`].
+pub(crate) const STAGE_ANY_LISTS: u8 = 1 << 0;
+pub(crate) const STAGE_ANY_PROMOTED_SRVS: u8 = 1 << 1;
+pub(crate) const STAGE_ANY_PROMOTED_VIEWS: u8 = 1 << 2;
+pub(crate) const STAGE_ANY_PROMOTED_CBVS: u8 = 1 << 3;
+
 /// Runtime metadata belongs to the finished pipeline. The same translation
 /// (and its Plan) can occur at different root offsets and with a different
 /// data volatility depending on the other stage.
@@ -946,6 +952,25 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
+    pub(crate) stage_flags: u8,
+    stage_has_promoted_views: u8,
+    stage_cache_static_eligible: u8,
+}
+
+impl HostPipeline {
+    #[inline]
+    pub(crate) fn stage_has_promoted_views(&self, stage_idx: usize) -> bool {
+        debug_assert!(stage_idx < 8);
+        1u8.checked_shl(stage_idx as u32)
+            .is_some_and(|bit| self.stage_has_promoted_views & bit != 0)
+    }
+
+    #[inline]
+    pub(crate) fn stage_cache_static_eligible(&self, stage_idx: usize) -> bool {
+        debug_assert!(stage_idx < 8);
+        1u8.checked_shl(stage_idx as u32)
+            .is_some_and(|bit| self.stage_cache_static_eligible & bit != 0)
+    }
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1007,6 +1032,44 @@ impl ParamMasks {
             self.mark(param, false);
         }
     }
+}
+
+fn derive_stage_flags(stages: &[Stage]) -> (u8, u8, u8) {
+    let mut flags = 0u8;
+    let mut views_mask = 0u8;
+    let mut cache_mask = 0u8;
+    for (idx, stage) in stages.iter().enumerate() {
+        let bit = 1u8.checked_shl(idx as u32).unwrap_or(0);
+        let has_promoted_views = !stage.promoted_table_srvs.is_empty()
+            || stage.promoted_bundle.is_some()
+            || !stage.promoted_table_uavs.is_empty()
+            || stage.promoted_uav_bundle.is_some();
+        let promoted_read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
+        let promoted_total_args = stage.promoted_srvs.len()
+            + stage.promoted_table_srvs.len()
+            + usize::from(stage.promoted_bundle.is_some())
+            + stage.promoted_cbvs.len();
+        if has_promoted_views {
+            flags |= STAGE_ANY_PROMOTED_VIEWS;
+            views_mask |= bit;
+        }
+        if promoted_read_only
+            && promoted_total_args > 0
+            && promoted_total_args <= crate::draw::PROMOTED_STAGE_MAX_ARGS
+        {
+            cache_mask |= bit;
+        }
+        if stage.plan.lists {
+            flags |= STAGE_ANY_LISTS;
+        }
+        if !stage.promoted_srvs.is_empty() {
+            flags |= STAGE_ANY_PROMOTED_SRVS;
+        }
+        if !stage.promoted_cbvs.is_empty() {
+            flags |= STAGE_ANY_PROMOTED_CBVS;
+        }
+    }
+    (flags, views_mask, cache_mask)
 }
 
 fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
@@ -1134,8 +1197,16 @@ impl HostPipeline {
                 )
             });
         }
+        let (stage_flags, stage_has_promoted_views, stage_cache_static_eligible) = derive_stage_flags(&built.stages);
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, static_data_params, rtas_params })
+        Some(HostPipeline {
+            built,
+            static_data_params,
+            rtas_params,
+            stage_flags,
+            stage_has_promoted_views,
+            stage_cache_static_eligible,
+        })
     }
 }
 
@@ -2606,6 +2677,23 @@ mod tests {
             lean: false,
             plan,
         }
+    }
+
+    #[test]
+    fn derive_stage_flags_precomputes_pipeline_and_stage_bits() {
+        let mut s = binding_stage(false);
+        let (flags, views_mask, cache_mask) = derive_stage_flags(std::slice::from_ref(&s));
+        assert_eq!(flags, STAGE_ANY_PROMOTED_SRVS | STAGE_ANY_PROMOTED_VIEWS | STAGE_ANY_PROMOTED_CBVS);
+        assert_eq!(views_mask, 1);
+        // Has promoted UAVs, so not eligible for read-only PromotedStageCache.
+        assert_eq!(cache_mask, 0);
+
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        let (flags, views_mask, cache_mask) = derive_stage_flags(std::slice::from_ref(&s));
+        assert_eq!(flags, STAGE_ANY_PROMOTED_SRVS | STAGE_ANY_PROMOTED_VIEWS | STAGE_ANY_PROMOTED_CBVS);
+        assert_eq!(views_mask, 1);
+        assert_eq!(cache_mask, 1);
     }
 
     #[test]

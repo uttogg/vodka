@@ -249,6 +249,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::gameinput::shutdown();
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(code as u32);
+    larp_gpu::drain_sweep_dropper();
     host::exit(code)
 }
 

@@ -287,6 +287,9 @@ pub fn start() {
             larp_gpu::on_background_thread(bind_background_ecores);
             larp_gpu::on_translator_thread(prefer_translator_ecores);
         }
+        if pcore_soft_cpu_sets().is_some() {
+            larp_gpu::on_translator_pcore(set_translator_pcore_preference);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
@@ -397,19 +400,30 @@ fn system_cpu_sets() -> &'static [(u8, u32)] {
     })
 }
 
-/// Applies Windows 10/11 soft `CpuSet` preference (`SetThreadSelectedCpuSets`) to `thread`.
-fn set_thread_selected_cpu_sets(thread: *mut c_void, ids: &[u32]) -> bool {
-    if ids.is_empty() {
-        return false;
-    }
+fn set_thread_selected_cpu_sets_raw(thread: *mut c_void, ptr: *const u32, len: u32) -> bool {
     type SetCpuSetsFn = extern "system" fn(*mut c_void, *const u32, u32) -> i32;
     static FN: OnceLock<Option<usize>> = OnceLock::new();
     let Some(addr) = *FN.get_or_init(|| crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")) else {
         return false;
     };
-    // SAFETY: `kernel32.dll!SetThreadSelectedCpuSets` has this signature; `ids` is valid for `ids.len()`.
+    // SAFETY: `kernel32.dll!SetThreadSelectedCpuSets` has this signature; when `len > 0`,
+    // `ptr` points to `len` valid CpuSet IDs; when `len == 0`, `(null, 0)` clears any selection.
     let set: SetCpuSetsFn = unsafe { std::mem::transmute::<usize, SetCpuSetsFn>(addr) };
-    set(thread, ids.as_ptr(), ids.len() as u32) != 0
+    set(thread, ptr, len) != 0
+}
+
+/// Applies Windows 10/11 soft `CpuSet` preference (`SetThreadSelectedCpuSets`) to `thread`.
+fn set_thread_selected_cpu_sets(thread: *mut c_void, ids: &[u32]) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    set_thread_selected_cpu_sets_raw(thread, ids.as_ptr(), ids.len() as u32)
+}
+
+/// Clears any thread-selected `CpuSet` preference on `thread`, returning it to
+/// unrestricted scheduling across the process affinity mask.
+fn clear_thread_selected_cpu_sets(thread: *mut c_void) -> bool {
+    set_thread_selected_cpu_sets_raw(thread, std::ptr::null(), 0)
 }
 
 static PCORE_CPU_SETS: OnceLock<Vec<u32>> = OnceLock::new();
@@ -442,6 +456,34 @@ pub(crate) fn prefer_translator_ecores() {
             "thread placement: deferred list translators prefer E-cores via soft CpuSets (overflow to idle P-cores allowed)"
         );
     }
+}
+
+/// Dynamically applies or clears soft P-core `CpuSet` preference for a
+/// `larp-list-*` translator thread handle (serialized by `WorkerSlot::ctrl`).
+/// Guides Windows 11 Thread Director to pull a demand-boosted critical-path
+/// translator off slow E-cores onto an available P-core without hard affinity,
+/// then restores unrestricted scheduling on demotion. Returns whether the
+/// requested `CpuSet` transition succeeded.
+fn set_translator_pcore_preference(handle: usize, prefer_pcores: bool) -> bool {
+    let Some(ids) = pcore_soft_cpu_sets() else {
+        return !prefer_pcores;
+    };
+    let target = if handle != 0 { handle as *mut c_void } else { current_thread() };
+    let ok = if prefer_pcores {
+        set_thread_selected_cpu_sets(target, ids)
+    } else {
+        clear_thread_selected_cpu_sets(target)
+    };
+    if prefer_pcores && ok {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                pcore_sets = ids.len(),
+                "thread placement: demand-boosted deferred-list translators prefer P-cores via soft CpuSets"
+            );
+        }
+    }
+    ok
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
@@ -1664,11 +1706,44 @@ pub(crate) mod tests {
         }
         let first_id = sets[0].1;
         let ok = std::thread::spawn(move || {
-            super::set_thread_selected_cpu_sets(super::current_thread(), &[first_id])
+            let set_ok = super::set_thread_selected_cpu_sets(super::current_thread(), &[first_id]);
+            let clear_ok = super::clear_thread_selected_cpu_sets(super::current_thread());
+            set_ok && clear_ok
         })
         .join()
         .unwrap();
-        assert!(ok, "SetThreadSelectedCpuSets should succeed on Windows 10/11");
+        assert!(ok, "SetThreadSelectedCpuSets set and clear should succeed on Windows 10/11");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cpu_sets_apply_and_clear_via_duplicated_thread_set_information_handle() {
+        use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+        let sets = super::system_cpu_sets();
+        if sets.is_empty() {
+            return;
+        }
+        let first_id = sets[0].1;
+        let ok = std::thread::spawn(move || {
+            let mut dup: HANDLE = std::ptr::null_mut();
+            // SAFETY: duplicating current thread with `THREAD_SET_INFORMATION` matches `thin::WorkerSlot`.
+            let dup_ok = unsafe {
+                let proc = GetCurrentProcess();
+                DuplicateHandle(proc, GetCurrentThread(), proc, &raw mut dup, THREAD_SET_INFORMATION, 0, 0) != 0
+            };
+            if !dup_ok || dup.is_null() {
+                return false;
+            }
+            let set_ok = super::set_thread_selected_cpu_sets(dup.cast(), &[first_id]);
+            let clear_ok = super::clear_thread_selected_cpu_sets(dup.cast());
+            // SAFETY: closing the unique duplicate handle created above.
+            unsafe { CloseHandle(dup) };
+            set_ok && clear_ok
+        })
+        .join()
+        .unwrap();
+        assert!(ok, "SetThreadSelectedCpuSets set/clear should succeed on THREAD_SET_INFORMATION handle");
     }
 
     #[test]

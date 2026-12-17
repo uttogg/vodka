@@ -4987,6 +4987,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+        let send = crate::host::SendResources(released);
+        let bytes = send.total_bytes();
+        crate::host::drop_off_submit(send, bytes);
     }
 }
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).

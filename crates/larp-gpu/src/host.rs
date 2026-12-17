@@ -971,6 +971,234 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
 }
 
+/// Free-threaded D3D12 resource batch sent to the off-submit sweep dropper once
+/// GPU work on its resources has finished.
+pub(crate) struct SendResources(pub(crate) Vec<ID3D12Resource>);
+
+// SAFETY: `ID3D12Resource` COM interfaces are free-threaded; callers only pass
+// fence-complete, exclusively owned handles.
+unsafe impl Send for SendResources {}
+
+impl SendResources {
+    /// Sum of `GetDesc().Width` across all upload staging buffers in this batch.
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.0.iter().fold(0u64, |acc, r| {
+            // SAFETY: `GetDesc` is a plain immutable query on a live `ID3D12Resource`.
+            let desc = unsafe { r.GetDesc() };
+            acc.saturating_add(desc.Width)
+        })
+    }
+}
+
+const SWEEP_DROP_QUEUE: usize = 16;
+const MAX_SWEEP_DROP_BYTES: u64 = 64 << 20;
+
+struct SweepDropReserve {
+    bytes: u64,
+    pending: std::sync::Arc<AtomicU64>,
+}
+
+impl Drop for SweepDropReserve {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.pending.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+struct SweepDropEntry {
+    // Field order matters: `_payload` drops before `_reserve` releases the
+    // pending byte budget so accounting covers live WDDM teardown.
+    _payload: Box<dyn std::any::Any + Send>,
+    _reserve: SweepDropReserve,
+}
+
+struct SweepDropDone(std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for SweepDropDone {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+}
+
+struct SweepDropper {
+    queue_cap: usize,
+    max_bytes: u64,
+    closed: bool,
+    failed: bool,
+    tx: Option<std::sync::mpsc::SyncSender<SweepDropEntry>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    done: Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    pending: std::sync::Arc<AtomicU64>,
+}
+
+impl SweepDropper {
+    fn new(queue_cap: usize, max_bytes: u64) -> Self {
+        Self {
+            queue_cap,
+            max_bytes,
+            closed: false,
+            failed: false,
+            tx: None,
+            handle: None,
+            done: None,
+            pending: std::sync::Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn start_worker(&mut self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SweepDropEntry>(self.queue_cap);
+        let done = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let worker_done = std::sync::Arc::clone(&done);
+        match std::thread::Builder::new().name("larp-sweep-drop".into()).spawn(move || {
+            let _signal = SweepDropDone(worker_done);
+            background_thread(true);
+            // SAFETY: lowers only this background drop worker's priority so
+            // WDDM teardown never preempts title or list-translator threads.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            rx.into_iter().for_each(drop);
+        }) {
+            Ok(handle) => {
+                self.tx = Some(tx);
+                self.handle = Some(handle);
+                self.done = Some(done);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start sweep COM drop worker");
+                self.failed = true;
+            }
+        }
+    }
+}
+
+fn sweep_dropper() -> &'static Mutex<SweepDropper> {
+    static DROPPER: OnceLock<Mutex<SweepDropper>> = OnceLock::new();
+    DROPPER.get_or_init(|| Mutex::new(SweepDropper::new(SWEEP_DROP_QUEUE, MAX_SWEEP_DROP_BYTES)))
+}
+
+fn try_reserve_sweep_bytes(pending: &AtomicU64, bytes: u64, max_bytes: u64) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    pending
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let next = cur.checked_add(bytes)?;
+            (next <= max_bytes).then_some(next)
+        })
+        .is_ok()
+}
+
+fn drop_off_submit_in<T: Send + 'static>(lock: &Mutex<SweepDropper>, item: T, bytes: u64) -> bool {
+    let mut payload = Some(Box::new(item) as Box<dyn std::any::Any + Send>);
+    let mut rejected: Option<SweepDropEntry> = None;
+    let queued = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.failed {
+            false
+        } else {
+            if state.tx.is_none() {
+                state.start_worker();
+            }
+            if let Some(tx) = state.tx.as_ref() {
+                if try_reserve_sweep_bytes(&state.pending, bytes, state.max_bytes) {
+                    let entry = SweepDropEntry {
+                        _payload: payload.take().expect("payload taken once"),
+                        _reserve: SweepDropReserve {
+                            bytes,
+                            pending: std::sync::Arc::clone(&state.pending),
+                        },
+                    };
+                    match tx.try_send(entry) {
+                        Ok(()) => true,
+                        Err(
+                            std::sync::mpsc::TrySendError::Full(entry)
+                            | std::sync::mpsc::TrySendError::Disconnected(entry),
+                        ) => {
+                            rejected = Some(entry);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    };
+    // Drop rejected/unqueued payloads outside `lock` so COM teardown never
+    // runs while holding the dropper mutex.
+    drop(rejected);
+    drop(payload);
+    queued
+}
+
+fn drain_sweep_dropper_in(
+    lock: &Mutex<SweepDropper>,
+    timeout: Option<std::time::Duration>,
+) -> bool {
+    let (handle, done) = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        drop(state.tx.take());
+        // Only the unbounded exit path takes and joins the OS thread handle;
+        // bounded callers wait solely on the `done` Condvar so they can never
+        // block past their deadline in OS thread-exit teardown.
+        let handle = if timeout.is_none() { state.handle.take() } else { None };
+        (handle, state.done.clone())
+    };
+    let Some(done) = done else {
+        return true;
+    };
+    let (done_lock, cv) = &*done;
+    match timeout {
+        None => {
+            let guard = done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            drop(cv.wait_while(guard, |d| !*d).unwrap_or_else(|e| e.into_inner()));
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+            true
+        }
+        Some(limit) if limit.is_zero() => *done_lock.lock().unwrap_or_else(|e| e.into_inner()),
+        Some(limit) => {
+            let guard = done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *cv.wait_timeout_while(guard, limit, |d| !*d)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        }
+    }
+}
+
+/// Drops already-unused non-VRAM upload staging COM objects on a low-priority
+/// E-core worker so WDDM teardown never stalls `Host::submit`'s `pre_prep_ms`.
+/// Bounded by both queue depth (`SWEEP_DROP_QUEUE`) and total pending bytes
+/// (`MAX_SWEEP_DROP_BYTES`); falls back to dropping inline if full, over
+/// budget, shut down, or if the worker could not start.
+pub(crate) fn drop_off_submit<T: Send + 'static>(item: T, bytes: u64) {
+    let _ = drop_off_submit_in(sweep_dropper(), item, bytes);
+}
+
+/// Flushes and joins the off-submit sweep COM dropper on clean exit so no
+/// queued D3D12 COM releases race process teardown.
+pub fn drain_sweep_dropper() {
+    let _ = drain_sweep_dropper_in(sweep_dropper(), None);
+}
+
+/// Closes the off-submit sweep COM dropper and waits at most `timeout` for
+/// queued drops to finish. Returns `true` if drained, `false` if timed out
+/// (leaving deadline-bound callers free to proceed to `TerminateProcess`).
+pub fn drain_sweep_dropper_timeout(timeout: std::time::Duration) -> bool {
+    drain_sweep_dropper_in(sweep_dropper(), Some(timeout))
+}
+
 /// Detach completed leases while the pool is locked. The native allocator
 /// reset and free-list insertion happen only after the lock is released.
 fn completed_leases<'a, L: 'a>(
@@ -1966,6 +2194,7 @@ pub fn on_frame_thread(start: fn()) {
 
 static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
 static ON_TRANSLATOR_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_TRANSLATOR_PCORE: OnceLock<fn(usize, bool) -> bool> = OnceLock::new();
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static BACKGROUND_ECORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1981,6 +2210,12 @@ pub fn on_background_thread(bind: fn(bool)) {
 /// E-cores on hybrid CPUs while still allowing overflow onto idle P-cores.
 pub fn on_translator_thread(start: fn()) {
     let _ = ON_TRANSLATOR_THREAD.set(start);
+}
+
+/// Sets what demand-boosted deferred command-list translator threads call to
+/// softly prefer (`true`) or clear (`false`) P-core `CpuSets` on hybrid CPUs.
+pub fn on_translator_pcore(set: fn(usize, bool) -> bool) {
+    let _ = ON_TRANSLATOR_PCORE.set(set);
 }
 
 /// Records the number of logical processors bound to title/frame threads.
@@ -2023,6 +2258,15 @@ pub(crate) fn background_thread(ecores_only: bool) {
 pub(crate) fn translator_thread() {
     if let Some(start) = ON_TRANSLATOR_THREAD.get() {
         start();
+    }
+}
+
+/// Applies (`prefer_pcores = true`) or clears (`false`) soft P-core `CpuSet`
+/// preference on a `larp-list-*` translator thread handle.
+pub(crate) fn translator_pcore(handle: usize, prefer_pcores: bool) -> bool {
+    match ON_TRANSLATOR_PCORE.get() {
+        Some(set) => set(handle, prefer_pcores),
+        None => !prefer_pcores,
     }
 }
 
@@ -5049,6 +5293,79 @@ mod scratch_pool_tests {
         let dropper = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_ne!(dropper, std::thread::current().id());
         drop(worker);
+    }
+
+    #[test]
+    fn sweep_dropper_enforces_byte_budget_and_drains_cleanly() {
+        use std::sync::mpsc;
+
+        struct BlockingProbe {
+            started: mpsc::Sender<std::thread::ThreadId>,
+            release: mpsc::Receiver<()>,
+            finished: mpsc::Sender<std::thread::ThreadId>,
+        }
+        impl Drop for BlockingProbe {
+            fn drop(&mut self) {
+                let tid = std::thread::current().id();
+                let _ = self.started.send(tid);
+                let _ = self.release.recv_timeout(std::time::Duration::from_secs(5));
+                let _ = self.finished.send(tid);
+            }
+        }
+        struct TidProbe(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for TidProbe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+
+        let dropper = Mutex::new(SweepDropper::new(4, 1024));
+        let main_tid = std::thread::current().id();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        // Item 1 (600 B) runs on the worker and blocks inside Drop; its bytes
+        // stay reserved until the payload finishes dropping.
+        assert!(drop_off_submit_in(
+            &dropper,
+            BlockingProbe { started: started_tx, release: release_rx, finished: done_tx.clone() },
+            600,
+        ));
+        let worker_tid = started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(worker_tid, main_tid);
+        assert_eq!(dropper.lock().unwrap().pending.load(Ordering::Acquire), 600);
+
+        // Item 2 (500 B -> 1100 > 1024) exceeds the byte cap and drops inline.
+        let (inline_tx, inline_rx) = mpsc::channel();
+        assert!(!drop_off_submit_in(&dropper, TidProbe(inline_tx), 500));
+        assert_eq!(inline_rx.try_recv().unwrap(), main_tid);
+        assert_eq!(dropper.lock().unwrap().pending.load(Ordering::Acquire), 600);
+
+        // Item 3 (400 B -> 1000 <= 1024) fits and waits behind item 1.
+        assert!(drop_off_submit_in(&dropper, TidProbe(done_tx), 400));
+        assert_eq!(dropper.lock().unwrap().pending.load(Ordering::Acquire), 1000);
+
+        // Bounded drain times out cleanly while item 1 is still blocked without
+        // hanging or losing the join handle.
+        assert!(!drain_sweep_dropper_in(&dropper, Some(std::time::Duration::ZERO)));
+        assert!(!drain_sweep_dropper_in(&dropper, Some(std::time::Duration::from_millis(15))));
+
+        // Unblock item 1: bounded drain observes completion without taking the
+        // join handle, and unbounded drain finishes joining cleanly.
+        release_tx.send(()).unwrap();
+        assert!(drain_sweep_dropper_in(&dropper, Some(std::time::Duration::from_secs(5))));
+        assert!(dropper.lock().unwrap().handle.is_some());
+        assert!(drain_sweep_dropper_in(&dropper, None));
+        assert_eq!(done_rx.try_recv().unwrap(), worker_tid);
+        assert_eq!(done_rx.try_recv().unwrap(), worker_tid);
+        assert_eq!(dropper.lock().unwrap().pending.load(Ordering::Acquire), 0);
+
+        // Post-drain submissions always fall back to inline drop without respawning.
+        let (post_tx, post_rx) = mpsc::channel();
+        assert!(!drop_off_submit_in(&dropper, TidProbe(post_tx), 128));
+        assert_eq!(post_rx.try_recv().unwrap(), main_tid);
+        assert!(dropper.lock().unwrap().handle.is_none());
     }
 
     #[test]
