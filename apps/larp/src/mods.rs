@@ -143,12 +143,14 @@ pub struct UltrawideTarget {
 }
 
 static ULTRAWIDE_TARGET: std::sync::OnceLock<UltrawideTarget> = std::sync::OnceLock::new();
+static ULTRAWIDE_PENDING: std::sync::Mutex<Option<larp_ultrawide::Pending>> =
+    std::sync::Mutex::new(None);
 
 pub fn ultrawide_target() -> Option<UltrawideTarget> {
     ULTRAWIDE_TARGET.get().copied()
 }
 
-/// Starts the built-in VI-Ultrawide ([`larp_ultrawide`]) when
+/// Prepares the built-in VI-Ultrawide ([`larp_ultrawide`]) when
 /// `LARP_ULTRAWIDE=1`, its options in `ultrawide\uw-options.ini` beside the
 /// executable; or, for a Resolution the title does not list
 /// ([`unlisted_resolution`], 3440x1440 or 16:10), only its resolution, aspect and UI
@@ -156,6 +158,10 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
 /// then, and the back-buffer block, heaps and page pool stay this layer's
 /// (`hooks` capacities and `backbuffer_budget`, sized from that output).
 /// `game_dir` is the title's folder (its version check).
+///
+/// The memory patches themselves are applied synchronously on the startup
+/// thread by [`apply_ultrawide`] once [`larp_loader::load`] finishes, avoiding
+/// concurrent `VirtualProtect` races on `.text`.
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
     let custom = unlisted_resolution();
@@ -165,7 +171,8 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
         return;
     };
-    let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
+    let (started, pending) = larp_ultrawide::prepare_at(dir, game_dir.map(Path::to_path_buf), custom);
+    *ULTRAWIDE_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = pending;
     if started.patching
         && let Some(output) = started.res
     {
@@ -187,6 +194,27 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
             started.ini.display()
         ),
     }
+}
+
+/// Applies any prepared built-in VI-Ultrawide patches synchronously to the
+/// mapped title image at `base`, right after [`larp_loader::load`] completes.
+/// Returns `Err` only if an incomplete patch rollback left the image unsafe to run.
+pub fn apply_ultrawide(base: usize) -> anyhow::Result<()> {
+    let pending = ULTRAWIDE_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(pending) = pending {
+        let applied = pending
+            .apply_to_image(base)
+            .map_err(|e| anyhow::anyhow!("ultrawide patch rollback failed: {e}"))?;
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            applied,
+            "ultrawide patches finished"
+        );
+    }
+    Ok(())
 }
 
 /// The Resolution option's size (`LARP_RESOLUTION`) when the title's own

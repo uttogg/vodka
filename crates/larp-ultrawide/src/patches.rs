@@ -1050,6 +1050,7 @@ impl Gate {
     const WRITING: u8 = 1;
     const IN: u8 = 2;
     const CLOSED: u8 = 3;
+    const CORRUPT: u8 = 4;
 
     pub(crate) const fn new() -> Self {
         Self(std::sync::atomic::AtomicU8::new(Self::OPEN))
@@ -1068,18 +1069,63 @@ impl Gate {
             .is_ok()
     }
 
+    /// Acquires `WRITING` with an RAII guard that aborts to `CLOSED` unless [`GateWriteGuard::commit`]
+    /// or [`GateWriteGuard::fail_corrupt`] runs.
+    pub(crate) fn begin_guard(&self) -> Option<GateWriteGuard<'_>> {
+        self.begin().then(|| GateWriteGuard { gate: self, settled: false })
+    }
+
     /// The patcher, after its last write.
     pub(crate) fn finish(&self) {
         self.0.store(Self::IN, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The patcher, when a write fails and is cleanly rolled back (or on unwind from `WRITING`).
+    /// Only transitions from `WRITING` to `CLOSED`, never clobbering `IN` or `CORRUPT`.
+    pub(crate) fn abort(&self) {
+        use std::sync::atomic::Ordering;
+        let _ = self.0.compare_exchange(
+            Self::WRITING,
+            Self::CLOSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The patcher, when a write failed and rollback was incomplete, leaving residual patches in memory.
+    /// Transitions `WRITING -> CORRUPT` so callers never mistake an inconsistent image for a clean skip.
+    pub(crate) fn mark_corrupt(&self) {
+        use std::sync::atomic::Ordering;
+        let _ = self.0.compare_exchange(
+            Self::WRITING,
+            Self::CORRUPT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Closes an `OPEN` gate when no patches will be written (e.g. unsupported build or byte mismatch).
+    pub(crate) fn close(&self) {
+        use std::sync::atomic::Ordering;
+        let _ = self.0.compare_exchange(
+            Self::OPEN,
+            Self::CLOSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub(crate) fn closed(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CLOSED
     }
 
-    /// The host: true when every patch of the list is in (waiting while they are being written); false, and the
-    /// gate closed for good, when none is.
-    pub(crate) fn settle(&self) -> bool {
+    pub(crate) fn is_corrupt(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CORRUPT
+    }
+
+    /// The host: `Ok(true)` when every patch of the list is in (waiting while they are being written);
+    /// `Ok(false)`, and the gate closed for good, when none is; `Err` when a write failed with incomplete rollback.
+    pub(crate) fn try_settle(&self) -> Result<bool, &'static str> {
         use std::sync::atomic::Ordering;
         loop {
             match self.0.compare_exchange(
@@ -1088,16 +1134,512 @@ impl Gate {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return false,
+                Ok(_) => return Ok(false),
                 Err(Self::WRITING) => std::thread::yield_now(),
-                Err(state) => return state == Self::IN,
+                Err(Self::IN) => return Ok(true),
+                Err(Self::CLOSED) => return Ok(false),
+                Err(Self::CORRUPT) => {
+                    return Err("ultrawide patch rollback failed; mapped title image may contain partial patches");
+                }
+                Err(_) => return Ok(false),
             }
+        }
+    }
+
+    /// Convenience wrapper over [`Self::try_settle`] for boolean callers; refuses to mask `CORRUPT` as `false`.
+    pub(crate) fn settle(&self) -> bool {
+        match self.try_settle() {
+            Ok(in_game) => in_game,
+            Err(msg) => panic!("{msg}"),
+        }
+    }
+}
+
+pub(crate) struct GateWriteGuard<'a> {
+    gate: &'a Gate,
+    settled: bool,
+}
+
+impl GateWriteGuard<'_> {
+    pub(crate) fn commit(mut self) {
+        self.settled = true;
+        self.gate.finish();
+    }
+
+    pub(crate) fn fail_corrupt(mut self) {
+        self.settled = true;
+        self.gate.mark_corrupt();
+    }
+}
+
+impl Drop for GateWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.gate.abort();
         }
     }
 }
 
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
+
+const PAGE_SIZE: usize = 0x1000;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const MEM_RELEASE: u32 = 0x8000;
+
+fn release_alloc(slot: &mut Option<usize>) {
+    if let Some(addr) = slot.take() {
+        unsafe {
+            VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+fn release_image_alloc(slot: &mut Option<(usize, usize)>) {
+    if let Some((_, addr)) = slot.take() {
+        unsafe {
+            VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchFailStage {
+    LengthMismatch,
+    ProtectUnlock,
+    ProtectRestore,
+    FlushCache,
+}
+
+impl PatchFailStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LengthMismatch => "patch length mismatch",
+            Self::ProtectUnlock => "VirtualProtect(RWX) failed",
+            Self::ProtectRestore => "VirtualProtect(restore) failed",
+            Self::FlushCache => "FlushInstructionCache failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PatchWriteError {
+    index: usize,
+    addr: usize,
+    len: usize,
+    stage: PatchFailStage,
+    os_error: i32,
+    rollback_failures: usize,
+}
+
+/// Restores each saved `(start, len, old_prot)` page segment in reverse order, returning the number of failed calls.
+fn restore_pages(
+    pages: &[(usize, usize, u32)],
+    protect: &mut impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+) -> usize {
+    let mut failures = 0usize;
+    for &(seg_start, seg_len, old_prot) in pages.iter().rev() {
+        if old_prot != PAGE_EXECUTE_READWRITE {
+            let mut ignored = 0u32;
+            if protect(seg_start as *mut c_void, seg_len, old_prot, &mut ignored) == 0 {
+                failures += 1;
+            }
+        }
+    }
+    failures
+}
+
+/// Unlocks every 4 KiB page covering `[to, to + len)` individually so heterogeneous adjacent pages preserve their own
+/// protection flags. On error returns `(failed_addr, failed_len, os_error, partial_restore_failures)`.
+fn unlock_pages(
+    to: usize,
+    len: usize,
+    protect: &mut impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+    last_error: &mut impl FnMut() -> i32,
+) -> Result<Vec<(usize, usize, u32)>, (usize, usize, i32, usize)> {
+    let mut pages = Vec::with_capacity(1 + len / PAGE_SIZE);
+    let mut done = 0usize;
+    while done < len {
+        let seg_start = to.wrapping_add(done);
+        let page_rem = PAGE_SIZE - (seg_start & (PAGE_SIZE - 1));
+        let seg_len = page_rem.min(len - done);
+        let mut old_prot = 0u32;
+        if protect(seg_start as *mut c_void, seg_len, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+            let os_error = last_error();
+            let restore_failures = restore_pages(&pages, protect);
+            return Err((seg_start, seg_len, os_error, restore_failures));
+        }
+        pages.push((seg_start, seg_len, old_prot));
+        done += seg_len;
+    }
+    Ok(pages)
+}
+
+/// Rolls back the patch at `to` whose true pre-patch per-page protections are recorded in `orig_pages`.
+fn rollback_current_patch(
+    to: usize,
+    old_bytes: &[u8],
+    orig_pages: &[(usize, usize, u32)],
+    protect: &mut impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+    flush: &mut impl FnMut(*const c_void, usize) -> i32,
+) -> usize {
+    if old_bytes.is_empty() {
+        return 0;
+    }
+    let mut unlocked = 0usize;
+    for &(seg_start, seg_len, _) in orig_pages {
+        let mut ignored = 0u32;
+        if protect(seg_start as *mut c_void, seg_len, PAGE_EXECUTE_READWRITE, &mut ignored) == 0 {
+            let mut failures = 1usize;
+            failures += restore_pages(&orig_pages[..unlocked], protect);
+            return failures;
+        }
+        unlocked += 1;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(old_bytes.as_ptr(), to as *mut u8, old_bytes.len());
+    }
+    let mut failures = restore_pages(orig_pages, protect);
+    if flush(to as *const c_void, old_bytes.len()) == 0 {
+        failures += 1;
+    }
+    failures
+}
+
+/// Rolls back `applied` in reverse order, returning the total count of rollback failures.
+fn rollback_patches(
+    base: usize,
+    applied: &[Patch],
+    protect: &mut impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+    flush: &mut impl FnMut(*const c_void, usize) -> i32,
+    last_error: &mut impl FnMut() -> i32,
+) -> usize {
+    let mut failures = 0usize;
+    for (prev_at, prev_old, _) in applied.iter().rev() {
+        if prev_old.is_empty() {
+            continue;
+        }
+        let prev_to = base.wrapping_add(*prev_at);
+        match unlock_pages(prev_to, prev_old.len(), protect, last_error) {
+            Ok(rb_pages) => {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(prev_old.as_ptr(), prev_to as *mut u8, prev_old.len());
+                }
+                failures += restore_pages(&rb_pages, protect);
+                if flush(prev_to as *const c_void, prev_old.len()) == 0 {
+                    failures += 1;
+                }
+            }
+            Err((_, _, _, partial_restore_failures)) => {
+                failures += 1 + partial_restore_failures;
+            }
+        }
+    }
+    failures
+}
+
+/// Applies `list` against `base` while unlocking/restoring every touched 4 KiB page individually, checking every
+/// `VirtualProtect` and `FlushInstructionCache` return value, and rolling back every previously written patch in
+/// reverse order on failure.
+fn apply_patch_list(base: usize, list: &[Patch]) -> Result<(), PatchWriteError> {
+    let proc = unsafe { GetCurrentProcess() };
+    apply_patch_list_with(
+        base,
+        list,
+        |addr, len, new_prot, old_prot| unsafe { VirtualProtect(addr, len, new_prot, old_prot) },
+        |addr, len| unsafe { FlushInstructionCache(proc, addr, len) },
+        || std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+    )
+}
+
+fn apply_patch_list_with(
+    base: usize,
+    list: &[Patch],
+    mut protect: impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+    mut flush: impl FnMut(*const c_void, usize) -> i32,
+    mut last_error: impl FnMut() -> i32,
+) -> Result<(), PatchWriteError> {
+    for (index, (at, old_bytes, new_bytes)) in list.iter().enumerate() {
+        if old_bytes.len() != new_bytes.len() {
+            return Err(PatchWriteError {
+                index,
+                addr: base.wrapping_add(*at),
+                len: new_bytes.len(),
+                stage: PatchFailStage::LengthMismatch,
+                os_error: 0,
+                rollback_failures: 0,
+            });
+        }
+    }
+    for (index, (at, old_bytes, new_bytes)) in list.iter().enumerate() {
+        if new_bytes.is_empty() {
+            continue;
+        }
+        let to = base.wrapping_add(*at);
+        let pages = match unlock_pages(to, new_bytes.len(), &mut protect, &mut last_error) {
+            Ok(pages) => pages,
+            Err((err_addr, err_len, os_error, partial_restore_failures)) => {
+                let rollback_failures = partial_restore_failures
+                    + rollback_patches(base, &list[..index], &mut protect, &mut flush, &mut last_error);
+                return Err(PatchWriteError {
+                    index,
+                    addr: err_addr,
+                    len: err_len,
+                    stage: PatchFailStage::ProtectUnlock,
+                    os_error,
+                    rollback_failures,
+                });
+            }
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(new_bytes.as_ptr(), to as *mut u8, new_bytes.len());
+        }
+        let mut restore_err: Option<(usize, usize, i32)> = None;
+        for &(seg_start, seg_len, old_prot) in pages.iter().rev() {
+            if old_prot != PAGE_EXECUTE_READWRITE {
+                let mut ignored = 0u32;
+                if protect(seg_start as *mut c_void, seg_len, old_prot, &mut ignored) == 0 && restore_err.is_none() {
+                    restore_err = Some((seg_start, seg_len, last_error()));
+                }
+            }
+        }
+        if let Some((err_addr, err_len, os_error)) = restore_err {
+            let rollback_failures = rollback_current_patch(to, old_bytes, &pages, &mut protect, &mut flush)
+                + rollback_patches(base, &list[..index], &mut protect, &mut flush, &mut last_error);
+            return Err(PatchWriteError {
+                index,
+                addr: err_addr,
+                len: err_len,
+                stage: PatchFailStage::ProtectRestore,
+                os_error,
+                rollback_failures,
+            });
+        }
+        if flush(to as *const c_void, new_bytes.len()) == 0 {
+            let os_error = last_error();
+            let rollback_failures = rollback_current_patch(to, old_bytes, &pages, &mut protect, &mut flush)
+                + rollback_patches(base, &list[..index], &mut protect, &mut flush, &mut last_error);
+            return Err(PatchWriteError {
+                index,
+                addr: to,
+                len: new_bytes.len(),
+                stage: PatchFailStage::FlushCache,
+                os_error,
+                rollback_failures,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// True when the options require the unhosted page-pool relocation patch from [`memory_only`].
+/// If missing, committing only `patch_list` would make `hooks::capacities` skip VODKA's own pool growth
+/// while leaving the title at stock page-pool capacities.
+fn requires_page_pool_patch(o: &Options) -> bool {
+    !o.hosted && pool_px(o).is_some()
+}
+
+/// Validates whether `extra` may be merged or omitted when `requires_page_pool_patch(o)` is checked.
+/// Returns `Ok(true)` to include `extra`, `Ok(false)` to omit optional `extra`, or `Err(reason)` to reject the whole batch.
+fn check_extra_patches(o: &Options, pages_at: Option<usize>, extra_bad: &[usize]) -> Result<bool, String> {
+    if requires_page_pool_patch(o) {
+        if pages_at.is_none() {
+            return Err("required page pool patch unavailable; no ultrawide patches".into());
+        }
+        if !extra_bad.is_empty() {
+            return Err(format!(
+                "game code differs at {}; required page pool patch missing, no ultrawide patches",
+                offsets(extra_bad)
+            ));
+        }
+    }
+    Ok(extra_bad.is_empty())
+}
+
+fn commit_patches(
+    base: usize,
+    list: &[Patch],
+    gate: &Gate,
+    hud_mem: &mut Option<usize>,
+    pages_mem: &mut Option<usize>,
+) -> Result<bool, String> {
+    commit_patches_with(
+        base,
+        list,
+        gate,
+        &tiles::GAME,
+        hud_mem,
+        pages_mem,
+        apply_patch_list,
+        release_alloc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_patches_with(
+    base: usize,
+    list: &[Patch],
+    gate: &Gate,
+    game_slot: &std::sync::atomic::AtomicUsize,
+    hud_mem: &mut Option<usize>,
+    pages_mem: &mut Option<usize>,
+    apply: impl FnOnce(usize, &[Patch]) -> Result<(), PatchWriteError>,
+    mut release: impl FnMut(&mut Option<usize>),
+) -> Result<bool, String> {
+    // VODKA: nothing between begin and commit/abort but the writes (a host settling waits for completion).
+    let Some(guard) = gate.begin_guard() else {
+        release(hud_mem);
+        release(pages_mem);
+        eprintln!("uw: the host went on without the patches; none made");
+        return Ok(false);
+    };
+    game_slot.store(base, std::sync::atomic::Ordering::Release);
+    match apply(base, list) {
+        Ok(()) => {
+            guard.commit();
+            eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+            Ok(true)
+        }
+        Err(err) if err.rollback_failures == 0 => {
+            game_slot.store(0, std::sync::atomic::Ordering::Release);
+            release(hud_mem);
+            release(pages_mem);
+            drop(guard);
+            eprintln!(
+                "uw: failed to apply patch {}/{} at {:#x} (len {}): {} (error {}); rolled back all patches",
+                err.index + 1,
+                list.len(),
+                err.addr,
+                err.len,
+                err.stage.label(),
+                err.os_error,
+            );
+            Ok(false)
+        }
+        Err(err) => {
+            // Incomplete rollback: residual jumps or hooks in the image may still reference `hud_mem`,
+            // `pages_mem`, or `game_slot`. Retain them safely, mark the gate `CORRUPT` (never `CLOSED`),
+            // and abort startup instead of risking UAF or executing half-patched code.
+            guard.fail_corrupt();
+            let msg = format!(
+                "failed to apply patch {}/{} at {:#x} (len {}): {} (error {}); rollback incomplete ({} failure(s))",
+                err.index + 1,
+                list.len(),
+                err.addr,
+                err.len,
+                err.stage.label(),
+                err.os_error,
+                err.rollback_failures,
+            );
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("uw: {msg}\n"));
+            Err(msg)
+        }
+    }
+}
+
+/// Applies the prepared patches synchronously to the already-mapped game image at `base`.
+///
+/// Called by VODKA on the main startup thread right after `larp_loader::load` finishes its `.text` rewrites
+/// (`tls::redirect`, `clzero`), eliminating concurrent `VirtualProtect` races on shared executable pages and
+/// deterministic startup races with [`Gate::settle`].
+///
+/// Returns `Ok(true)` when all patches were applied, `Ok(false)` when cleanly skipped or completely rolled back,
+/// or `Err(reason)` if a write failure could not be completely rolled back and startup must abort.
+pub(crate) fn patch_mapped_image(base: usize, o: &Options) -> Result<bool, String> {
+    patch_mapped_image_with_gate(base, o, &GATE)
+}
+
+fn patch_mapped_image_with_gate(base: usize, o: &Options, gate: &Gate) -> Result<bool, String> {
+    if gate.is_corrupt() {
+        return Err("ultrawide patch rollback failed; mapped title image may contain partial patches".into());
+    }
+    if gate.closed() {
+        eprintln!("uw: the host went on without the patches; none made");
+        return Ok(false);
+    }
+    let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
+    let id = (base != 0 && peek(base, 2).is_some_and(|b| b == b"MZ"))
+        .then(|| image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE))
+        .flatten();
+    let Some(id) = id else {
+        eprintln!("uw: mapped image at {base:#x} is not a supported game image; no ultrawide patches");
+        gate.close();
+        return Ok(false);
+    };
+    if !is_game_image(id, &read) {
+        eprintln!("uw: mapped image at {base:#x} is not a game executable; no ultrawide patches");
+        gate.close();
+        return Ok(false);
+    }
+    if !version_ok(o, id) {
+        gate.close();
+        return Ok(false);
+    }
+    let mut hud_mem = None;
+    if hud_k(o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+        hud_mem = alloc_near(base, &read, HUD_MEM);
+        if hud_mem.is_none() {
+            eprintln!("uw: no memory near the game for the HUD scale");
+        }
+    }
+    let hud_at = hud_mem.map(|m| m.wrapping_sub(base));
+    let mut pages_mem = None;
+    if requires_page_pool_patch(o) && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+        pages_mem = alloc_near(base, &read, PAGES_MEM);
+        if pages_mem.is_none() {
+            eprintln!("uw: no memory near the game for the page pool");
+        }
+    }
+    let pages_at = pages_mem.map(|m| m.wrapping_sub(base));
+    let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
+    let mut extra = memory_only(o, hud_at, pages_at);
+    extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
+    let extra_bad = differing(&extra, &read);
+    let include_extra = match check_extra_patches(o, pages_at, &extra_bad) {
+        Ok(include) => include,
+        Err(reason) => {
+            release_alloc(&mut hud_mem);
+            release_alloc(&mut pages_mem);
+            eprintln!("uw: {reason}");
+            gate.close();
+            return Ok(false);
+        }
+    };
+    let list = patch_list(o, &read).map(|mut l| {
+        if include_extra {
+            l.extend(extra);
+        } else {
+            release_alloc(&mut hud_mem);
+            release_alloc(&mut pages_mem);
+            eprintln!(
+                "uw: game code differs at {}; HUD scale, menu and page pool patches left out",
+                offsets(&extra_bad)
+            );
+        }
+        l
+    });
+    match list {
+        Ok(list) => {
+            if o.disable_upscaling == DisableUpscaling::Full
+                && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a)
+            {
+                eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
+            }
+            commit_patches(base, &list, gate, &mut hud_mem, &mut pages_mem)
+        }
+        Err(bad) => {
+            release_alloc(&mut hud_mem);
+            release_alloc(&mut pages_mem);
+            if bad.is_empty() {
+                eprintln!("uw: game image unreadable at {base:#x}; no ultrawide patches");
+            } else {
+                eprintln!("uw: game code differs at {}; no ultrawide patches", offsets(&bad));
+            }
+            gate.close();
+            Ok(false)
+        }
+    }
+}
 
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
@@ -1109,7 +1651,9 @@ pub fn memory_patcher(o: Options) {
     let mut bad: Vec<usize> = vec![]; // differing offsets
     // 30 min: a fork may prepare thousands of pipelines before it maps the game (VIctory-xmem: 8 min)
     while start.elapsed() < std::time::Duration::from_secs(1800) {
-        if GATE.closed() {
+        if GATE.closed() || GATE.is_corrupt() {
+            release_image_alloc(&mut hud_mem);
+            release_image_alloc(&mut pages_mem);
             eprintln!("uw: the host went on without the patches; none made");
             return;
         }
@@ -1138,10 +1682,15 @@ pub fn memory_patcher(o: Options) {
                 // Memory below the image gets a negative RVA, held wrapped: rel() and the wrapping adds here take it.
                 let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
                 // VODKA (`hosted`) grows the page pool itself.
-                if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+                if !pages_tried && requires_page_pool_patch(&o) && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
-                    if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
+                    if pages_mem.is_none() {
+                        eprintln!("uw: no memory near the game for the page pool; no ultrawide patches");
+                        release_image_alloc(&mut hud_mem);
+                        GATE.close();
+                        return;
+                    }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
                 // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
@@ -1149,8 +1698,20 @@ pub fn memory_patcher(o: Options) {
                 let mut extra = memory_only(&o, hud_at, pages_at);
                 extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
                 let extra_bad = differing(&extra, &read);
+                let include_extra = match check_extra_patches(&o, pages_at, &extra_bad) {
+                    Ok(include) => include,
+                    Err(_) => {
+                        if !extra_bad.is_empty() {
+                            bad = extra_bad;
+                        } else {
+                            bad = vec![0x1d488b1];
+                        }
+                        addr = m.base + m.size.max(0x1000);
+                        continue;
+                    }
+                };
                 let list = patch_list(&o, &read).map(|mut l| {
-                    if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
+                    if include_extra { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
                     l
                 });
                 if let Err(b) = &list && !b.is_empty() { bad = b.clone() }
@@ -1158,22 +1719,27 @@ pub fn memory_patcher(o: Options) {
                     if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
                         eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
                     }
-                    // VODKA: nothing between begin and finish but the writes (a host settling waits for finish).
-                    if !GATE.begin() {
-                        eprintln!("uw: the host went on without the patches; none made");
-                        return;
+                    let take_for_base = |slot: &mut Option<(usize, usize)>| {
+                        slot.take().and_then(|(b, p)| {
+                            if b == base && include_extra {
+                                Some(p)
+                            } else {
+                                release_alloc(&mut Some(p));
+                                None
+                            }
+                        })
+                    };
+                    let mut commit_hud = take_for_base(&mut hud_mem);
+                    let mut commit_pages = take_for_base(&mut pages_mem);
+                    if let Err(msg) = commit_patches(base, &list, &GATE, &mut commit_hud, &mut commit_pages) {
+                        // Legacy background `start`/`start_at` path has no synchronous caller to return `Err` to;
+                        // avoid panicking on a broken stderr pipe before `abort()` terminates the process.
+                        let _ = std::io::Write::write_fmt(
+                            &mut std::io::stderr(),
+                            format_args!("uw: fatal: {msg}; aborting process\n"),
+                        );
+                        std::process::abort();
                     }
-                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
-                    for (at, _, new) in &list {
-                        let (to, mut old) = (base.wrapping_add(*at), 0u32);
-                        unsafe {
-                            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
-                            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
-                        }
-                    }
-                    GATE.finish();
-                    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
                     return;
                 }
             }
@@ -1181,6 +1747,9 @@ pub fn memory_patcher(o: Options) {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    release_image_alloc(&mut hud_mem);
+    release_image_alloc(&mut pages_mem);
+    GATE.close();
     if bad.is_empty() {
         eprintln!("uw: game image not found in memory; no ultrawide patches");
     } else {
@@ -1453,6 +2022,322 @@ mod tests {
         assert_eq!(patches[1], (0x007e_9426, super::hex("909090"), super::hex("0f45c1")));
         assert_eq!(patches[2].0, 0x028e_f69a);
         assert_eq!(super::disable_fsr_4k(&read, false).len(), 4);
+    }
+
+    #[test]
+    fn gate_write_guard_aborts_on_drop_and_failed_begin_preserves_state() {
+        let g = std::sync::Arc::new(Gate::new());
+        let guard = g.begin_guard().expect("open gate yields guard");
+        // Calling begin_guard while WRITING must not clobber WRITING to CLOSED.
+        assert!(g.begin_guard().is_none());
+        let host = std::thread::spawn({
+            let g = g.clone();
+            move || g.settle()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!host.is_finished(), "failed begin_guard must not unblock settle early");
+        drop(guard);
+        assert!(!host.join().unwrap());
+        assert!(g.closed());
+        assert!(g.begin_guard().is_none());
+
+        // Calling begin_guard after IN must not clobber IN to CLOSED.
+        let g_in = Gate::new();
+        g_in.begin_guard().expect("open").commit();
+        assert!(g_in.begin_guard().is_none());
+        assert!(!g_in.closed());
+        assert!(g_in.settle());
+
+        let g2 = Gate::new();
+        g2.close();
+        assert!(g2.closed());
+        assert!(g2.begin_guard().is_none());
+        assert!(!g2.settle());
+    }
+
+    #[test]
+    fn apply_patch_list_rolls_back_when_virtual_protect_fails() {
+        let mut buf = vec![0xAAu8; 32];
+        let base = buf.as_mut_ptr() as usize;
+        let list = vec![
+            (0usize, vec![0xAA, 0xAA, 0xAA, 0xAA], vec![0x11, 0x22, 0x33, 0x44]),
+            (8usize, vec![0xAA, 0xAA], vec![0x55, 0x66]),
+            (16usize, vec![0xAA, 0xAA, 0xAA], vec![0x77, 0x88, 0x99]),
+        ];
+        let mut calls = 0usize;
+        let mut flushes = Vec::new();
+        let err = super::apply_patch_list_with(
+            base,
+            &list,
+            |addr, len, new_prot, old_prot| {
+                calls += 1;
+                // Fail the initial RWX request for patch 2 (offset 16):
+                // patches 0 and 1 each make 2 protect calls (RWX + restore RX) => calls 1..=4.
+                if calls == 5 {
+                    assert_eq!(addr as usize, base + 16);
+                    assert_eq!(len, 3);
+                    assert_eq!(new_prot, super::PAGE_EXECUTE_READWRITE);
+                    return 0;
+                }
+                unsafe { *old_prot = 0x20 }; // PAGE_EXECUTE_READ
+                1
+            },
+            |addr, len| {
+                flushes.push((addr as usize - base, len));
+                1
+            },
+            || 487,
+        )
+        .unwrap_err();
+        assert_eq!(err.index, 2);
+        assert_eq!(err.addr, base + 16);
+        assert_eq!(err.len, 3);
+        assert_eq!(err.stage, super::PatchFailStage::ProtectUnlock);
+        assert_eq!(err.os_error, 487);
+        assert_eq!(err.rollback_failures, 0);
+        // Patches 0 and 1 were rolled back cleanly, and patch 2 was never written.
+        assert!(buf.iter().all(|&b| b == 0xAA));
+        // Forward writes flushed (0, 4), (8, 2), then reverse rollback flushed (8, 2), (0, 4).
+        assert_eq!(flushes, vec![(0, 4), (8, 2), (8, 2), (0, 4)]);
+    }
+
+    #[test]
+    fn apply_patch_list_reports_incomplete_rollback_and_commit_retains_resources() {
+        let mut buf = vec![0xBBu8; 32];
+        let base = buf.as_mut_ptr() as usize;
+        let list = vec![
+            (0usize, vec![0xBB; 4], vec![1, 2, 3, 4]),
+            (8usize, vec![0xBB; 4], vec![5, 6, 7, 8]),
+        ];
+        let mut calls = 0usize;
+        let err = super::apply_patch_list_with(
+            base,
+            &list,
+            |_, _, _, old_prot| {
+                calls += 1;
+                // Patch 0 unlock/restore succeed (calls 1..=2); patch 1 unlock fails (call 3);
+                // rollback unlock of patch 0 also fails (call 4).
+                if calls == 3 || calls == 4 {
+                    return 0;
+                }
+                unsafe { *old_prot = 0x20 };
+                1
+            },
+            |_, _| 1,
+            || 5,
+        )
+        .unwrap_err();
+        assert_eq!(err.index, 1);
+        assert_eq!(err.rollback_failures, 1);
+
+        let g = Gate::new();
+        let game = std::sync::atomic::AtomicUsize::new(0);
+        let mut hud = Some(0x1000_0000);
+        let mut pages = Some(0x2000_0000);
+        let mut released = Vec::new();
+        let res = super::commit_patches_with(
+            0x7000_0000,
+            &list,
+            &g,
+            &game,
+            &mut hud,
+            &mut pages,
+            |_, _| Err(err),
+            |slot| {
+                if let Some(a) = slot.take() {
+                    released.push(a);
+                }
+            },
+        );
+        assert!(res.is_err(), "incomplete rollback must abort startup");
+        assert!(g.is_corrupt(), "incomplete rollback must enter CORRUPT, not CLOSED");
+        assert!(!g.closed());
+        assert!(g.try_settle().is_err(), "try_settle must distinguish CORRUPT from clean skip");
+        assert!(g.begin_guard().is_none());
+        assert_eq!(game.load(std::sync::atomic::Ordering::Acquire), 0x7000_0000);
+        assert_eq!(hud, Some(0x1000_0000));
+        assert_eq!(pages, Some(0x2000_0000));
+        assert!(released.is_empty());
+        // Calling patch_mapped_image_with_gate on a CORRUPT gate must also return Err, never Ok(false).
+        let opts = crate::options::Options { res: Some((1920, 1200)), hosted: true, ..Default::default() };
+        assert!(super::patch_mapped_image_with_gate(0, &opts, &g).is_err());
+    }
+
+    #[test]
+    fn apply_patch_list_preserves_heterogeneous_page_protections_and_checks_restore_and_flush() {
+        // Allocate a buffer that definitely straddles a 4 KiB page boundary.
+        let mut buf = vec![0x55u8; super::PAGE_SIZE * 2];
+        let start = buf.as_mut_ptr() as usize;
+        let boundary = (start + super::PAGE_SIZE) & !(super::PAGE_SIZE - 1);
+        let off = boundary - start - 2; // 2 bytes on page 0, 4 bytes on page 1
+        let list = vec![(off, vec![0x55; 6], vec![1, 2, 3, 4, 5, 6])];
+        let mut ops = Vec::new();
+        super::apply_patch_list_with(
+            start,
+            &list,
+            |addr, len, new_prot, old_prot| {
+                let a = addr as usize;
+                ops.push((a - start, len, new_prot));
+                unsafe {
+                    *old_prot = if a < boundary { 0x20 } else { 0x02 };
+                }
+                1
+            },
+            |_, _| 1,
+            || 0,
+        )
+        .expect("cross-page patch succeeds");
+        assert_eq!(
+            ops,
+            vec![
+                (off, 2, super::PAGE_EXECUTE_READWRITE),
+                (off + 2, 4, super::PAGE_EXECUTE_READWRITE),
+                (off + 2, 4, 0x02),
+                (off, 2, 0x20),
+            ]
+        );
+        assert_eq!(&buf[off..off + 6], &[1, 2, 3, 4, 5, 6]);
+
+        // FlushInstructionCache returning 0 rolls back the written patch cleanly.
+        let mut buf2 = vec![0x44u8; 16];
+        let b2 = buf2.as_mut_ptr() as usize;
+        let list2 = vec![
+            (0usize, vec![0x44; 2], vec![0x90, 0x90]),
+            (4usize, vec![0x44; 2], vec![0xCC, 0xCC]),
+        ];
+        let mut flush_calls = 0usize;
+        let err = super::apply_patch_list_with(
+            b2,
+            &list2,
+            |_, _, _, old_prot| {
+                unsafe { *old_prot = 0x20 };
+                1
+            },
+            |_, _| {
+                flush_calls += 1;
+                if flush_calls == 2 { 0 } else { 1 }
+            },
+            || 87,
+        )
+        .unwrap_err();
+        assert_eq!(err.index, 1);
+        assert_eq!(err.stage, super::PatchFailStage::FlushCache);
+        assert_eq!(err.rollback_failures, 0);
+        assert!(buf2.iter().all(|&b| b == 0x44));
+
+        // VirtualProtect restore returning 0 rolls back with original protection.
+        let mut buf3 = vec![0x33u8; 16];
+        let b3 = buf3.as_mut_ptr() as usize;
+        let mut p_calls = 0usize;
+        let err3 = super::apply_patch_list_with(
+            b3,
+            &[(0usize, vec![0x33; 4], vec![9, 8, 7, 6])],
+            |_, _, _, old_prot| {
+                p_calls += 1;
+                if p_calls == 2 {
+                    return 0; // fail restore of patch 0
+                }
+                unsafe { *old_prot = 0x20 };
+                1
+            },
+            |_, _| 1,
+            || 6,
+        )
+        .unwrap_err();
+        assert_eq!(err3.index, 0);
+        assert_eq!(err3.stage, super::PatchFailStage::ProtectRestore);
+        assert_eq!(err3.rollback_failures, 0);
+        assert!(buf3.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn unhosted_missing_required_page_pool_rejects_whole_batch() {
+        let unhosted_big = crate::options::Options {
+            res: Some((7680, 2160)),
+            hosted: false,
+            ..Default::default()
+        };
+        assert!(super::requires_page_pool_patch(&unhosted_big));
+        assert!(super::check_extra_patches(&unhosted_big, None, &[]).is_err());
+        assert!(super::check_extra_patches(&unhosted_big, Some(0x1000), &[0x1d488ac]).is_err());
+        assert_eq!(super::check_extra_patches(&unhosted_big, Some(0x1000), &[]), Ok(true));
+
+        let hosted = crate::options::Options {
+            res: Some((1920, 1200)),
+            hosted: true,
+            ..Default::default()
+        };
+        assert!(!super::requires_page_pool_patch(&hosted));
+        assert_eq!(super::check_extra_patches(&hosted, None, &[0x13cbca0]), Ok(false));
+    }
+
+    #[test]
+    fn apply_patch_list_rejects_length_mismatch_before_writing() {
+        let mut buf = vec![0xCCu8; 16];
+        let base = buf.as_mut_ptr() as usize;
+        let list = vec![
+            (0usize, vec![0xCC, 0xCC], vec![0x90, 0x90]),
+            (4usize, vec![0xCC], vec![0x90, 0x90]),
+        ];
+        let mut protect_called = false;
+        let err = super::apply_patch_list_with(
+            base,
+            &list,
+            |_, _, _, _| {
+                protect_called = true;
+                1
+            },
+            |_, _| 1,
+            || 0,
+        )
+        .unwrap_err();
+        assert_eq!(err.index, 1);
+        assert_eq!(err.stage, super::PatchFailStage::LengthMismatch);
+        assert!(!protect_called);
+        assert!(buf.iter().all(|&b| b == 0xCC));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_patch_list_writes_readonly_page_and_restores_protection() {
+        use std::ffi::c_void;
+        const PAGE_READONLY: u32 = 0x02;
+        let page = unsafe { super::VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x04) };
+        assert!(!page.is_null());
+        unsafe {
+            std::ptr::write_bytes(page as *mut u8, 0x11, 0x1000);
+            let mut old = 0u32;
+            assert_ne!(super::VirtualProtect(page, 0x1000, PAGE_READONLY, &mut old), 0);
+        }
+        let base = page as usize;
+        let list = vec![
+            (0x10usize, vec![0x11; 4], vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            (0x40usize, vec![0x11; 2], vec![0x90, 0x90]),
+        ];
+        super::apply_patch_list(base, &list).expect("patch readonly page");
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts((base + 0x10) as *const u8, 4), &[0xDE, 0xAD, 0xBE, 0xEF]);
+            assert_eq!(std::slice::from_raw_parts((base + 0x40) as *const u8, 2), &[0x90, 0x90]);
+            let mut m = super::Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
+            assert_ne!(super::VirtualQuery(page as *const c_void, &mut m, size_of::<super::Mbi>()), 0);
+            assert_eq!(m.protect, PAGE_READONLY);
+            super::VirtualFree(page, 0, super::MEM_RELEASE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn patch_mapped_image_closes_gate_when_image_invalid_or_gate_settled() {
+        let opts = crate::options::Options { res: Some((1920, 1200)), hosted: true, ..Default::default() };
+        let g = Gate::new();
+        assert_eq!(super::patch_mapped_image_with_gate(0, &opts, &g), Ok(false));
+        assert!(g.closed());
+        assert!(!g.settle());
+
+        let g2 = Gate::new();
+        assert!(!g2.settle());
+        assert_eq!(super::patch_mapped_image_with_gate(0, &opts, &g2), Ok(false));
+        assert!(g2.closed());
     }
 }
 

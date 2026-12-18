@@ -32,10 +32,30 @@ pub struct Started {
     pub ui: Option<(u32, u32)>,
     /// VODKA owns the heap, alias pool and back-buffer sizes.
     pub hosted: bool,
-    /// True when any memory patch was asked for (and the patcher thread started).
+    /// True when any memory patch was asked for.
     pub patching: bool,
     /// The options file.
     pub ini: PathBuf,
+}
+
+/// Prepared patcher options from [`prepare_at`], waiting for the host to pass
+/// the mapped title image base to [`Pending::apply_to_image`].
+pub struct Pending {
+    options: options::Options,
+}
+
+impl Pending {
+    /// Applies the prepared patches synchronously to the mapped title image at
+    /// `base`. Call on the host's startup thread once the title image is mapped
+    /// and loader-level `.text` rewrites have completed, before other host hooks
+    /// or title threads run.
+    ///
+    /// Returns `Ok(true)` when every patch was applied, `Ok(false)` when the
+    /// image was skipped or completely rolled back, or `Err(reason)` if a patch
+    /// failure left an incomplete rollback and startup must abort.
+    pub fn apply_to_image(self, base: usize) -> Result<bool, String> {
+        patches::patch_mapped_image(base, &self.options)
+    }
 }
 
 fn resolve_options(custom: Option<(u32, u32)>, ini: impl FnOnce() -> options::Options) -> options::Options {
@@ -44,6 +64,30 @@ fn resolve_options(custom: Option<(u32, u32)>, ini: impl FnOnce() -> options::Op
     }
     let o = ini();
     options::Options { hosted: patches::host_covers(&o), ..o }
+}
+
+fn init_runtime(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> (options::Options, Option<(u32, u32)>, PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = sys::DIR.set(dir.clone());
+    if let Some(game) = game_dir
+        && std::env::var_os("VICTORY_GAME_DIR").is_none()
+    {
+        set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
+    }
+    patches::restore_exe();
+    let o = resolve_options(custom, options::options);
+    let ui = patches::ui_size(&o);
+    if o.disable_upscaling != options::DisableUpscaling::Off {
+        set_env("VICTORY_RENDER_SCALE", "1");
+    }
+    if o.borderless != options::Borderless::Off {
+        let (mode, res) = (o.borderless, o.res);
+        std::thread::Builder::new()
+            .name("ultrawide-window".into())
+            .spawn(move || window::borderless_watcher(mode, res))
+            .ok();
+    }
+    (o, ui, dir.join("uw-options.ini"))
 }
 
 /// Reads `uw-options.ini` in `dir` (created there on first start) and starts
@@ -62,19 +106,7 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
 pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = sys::DIR.set(dir.clone());
-    if let Some(game) = game_dir
-        && std::env::var_os("VICTORY_GAME_DIR").is_none()
-    {
-        set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
-    }
-    patches::restore_exe();
-    let o = resolve_options(custom, options::options);
-    let ui = patches::ui_size(&o);
-    if o.disable_upscaling != options::DisableUpscaling::Off {
-        set_env("VICTORY_RENDER_SCALE", "1");
-    }
+    let (o, ui, ini) = init_runtime(dir, game_dir, custom);
     let patching = patches::wanted(&o) && {
         let o2 = o.clone();
         std::thread::Builder::new()
@@ -82,24 +114,36 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
             .spawn(move || patches::memory_patcher(o2))
             .is_ok()
     };
-    if o.borderless != options::Borderless::Off {
-        let (mode, res) = (o.borderless, o.res);
-        std::thread::Builder::new()
-            .name("ultrawide-window".into())
-            .spawn(move || window::borderless_watcher(mode, res))
-            .ok();
-    }
-    Started { res: o.res, ui, hosted: o.hosted, patching, ini: dir.join("uw-options.ini") }
+    Started { res: o.res, ui, hosted: o.hosted, patching, ini }
 }
 
-/// VODKA: whether the patches [`start_at`] asked for are in the game, for
-/// sizing memory from them: true once every patch of its list is written
-/// (waiting while they are being written); otherwise false, and the
+/// Like [`start_at`], except the host applies the memory patches synchronously
+/// via [`Pending::apply_to_image`] once the title image is mapped instead of
+/// spawning a background `VirtualQuery` polling thread.
+pub fn prepare_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> (Started, Option<Pending>) {
+    let (o, ui, ini) = init_runtime(dir, game_dir, custom);
+    let patching = patches::wanted(&o);
+    let pending = patching.then(|| Pending { options: o.clone() });
+    (Started { res: o.res, ui, hosted: o.hosted, patching, ini }, pending)
+}
+
+/// VODKA: whether the patches [`start_at`] or [`prepare_at`] asked for are in
+/// the game, for sizing memory from them: true once every patch of its list is
+/// written (waiting while they are being written); otherwise false, and the
 /// patcher then writes none for the rest of the run (no late patch to a
 /// size the host has already gone without). Call once the game image is
 /// loaded, before what depends on the answer.
+///
+/// Panics if a write failure left an incomplete rollback (`CORRUPT`); use
+/// [`try_settle`] to inspect that error without panicking.
 pub fn settle() -> bool {
     patches::GATE.settle()
+}
+
+/// Fallible form of [`settle`] that distinguishes an incomplete patch rollback
+/// (`Err`) from a clean skip (`Ok(false)`).
+pub fn try_settle() -> Result<bool, &'static str> {
+    patches::GATE.try_settle()
 }
 
 /// The size the UI is laid out at for a `res` output with the default

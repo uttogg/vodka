@@ -4,8 +4,8 @@
 //! program not recognised here behaves as it did before. The one program writing the list and the ones reading it are
 //! found by their instructions and rewritten as the title hands them to the device.
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::sys::VirtualProtect;
 
@@ -295,25 +295,196 @@ unsafe extern "system" fn stream(this: usize, desc: *const [usize; 2], iid: usiz
     unsafe { f(this, desc, iid, out) }
 }
 
+static VTABLE_LOCK: Mutex<()> = Mutex::new(());
+static VTABLE_CORRUPT: AtomicBool = AtomicBool::new(false);
+
+const PAGE_SIZE: usize = 0x1000;
+const PAGE_READWRITE: u32 = 0x04;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotWriteError {
+    /// Slot unchanged and every touched page protection restored.
+    RolledBack,
+    /// Slot contents or page protections could not be completely restored.
+    IncompleteRollback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtableHookError {
+    /// Failed at `slot`, and every slot modified by this call was cleanly restored.
+    RolledBack { slot: usize },
+    /// Failed at `slot` and rollback itself failed (`failures` unrecovered step(s)).
+    IncompleteRollback { slot: usize, failures: usize },
+    /// A previous installation attempt left the vtable in an unrecovered partial state.
+    Corrupt,
+}
+
+unsafe fn write_vtable_slot_with(
+    slot: *mut usize,
+    value: usize,
+    protect: &mut impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+) -> Result<(), SlotWriteError> {
+    let addr = slot as usize;
+    let len = size_of::<usize>();
+    let mut pages = Vec::with_capacity(2);
+    let mut done = 0usize;
+    while done < len {
+        let seg_start = addr.wrapping_add(done);
+        let page_rem = PAGE_SIZE - (seg_start & (PAGE_SIZE - 1));
+        let seg_len = page_rem.min(len - done);
+        let mut old_prot = 0u32;
+        if protect(seg_start as *mut c_void, seg_len, PAGE_READWRITE, &mut old_prot) == 0 {
+            let mut restore_failed = false;
+            for &(s, l, p) in pages.iter().rev() {
+                if p != PAGE_READWRITE {
+                    let mut ignored = 0u32;
+                    if protect(s as *mut c_void, l, p, &mut ignored) == 0 {
+                        restore_failed = true;
+                    }
+                }
+            }
+            return Err(if restore_failed {
+                SlotWriteError::IncompleteRollback
+            } else {
+                SlotWriteError::RolledBack
+            });
+        }
+        pages.push((seg_start, seg_len, old_prot));
+        done += seg_len;
+    }
+    let prev = unsafe { *slot };
+    unsafe { *slot = value };
+    let mut restore_failed = false;
+    for &(seg_start, seg_len, old_prot) in pages.iter().rev() {
+        if old_prot != PAGE_READWRITE {
+            let mut ignored = 0u32;
+            if protect(seg_start as *mut c_void, seg_len, old_prot, &mut ignored) == 0 {
+                restore_failed = true;
+            }
+        }
+    }
+    if restore_failed {
+        // Attempt rollback of the slot itself to `prev` with original per-page protections,
+        // and report IncompleteRollback if either the write-back or any protection restore fails.
+        let mut unlocked = 0usize;
+        let mut rollback_ok = true;
+        for &(seg_start, seg_len, _) in &pages {
+            let mut ignored = 0u32;
+            if protect(seg_start as *mut c_void, seg_len, PAGE_READWRITE, &mut ignored) == 0 {
+                rollback_ok = false;
+                break;
+            }
+            unlocked += 1;
+        }
+        if rollback_ok {
+            unsafe { *slot = prev };
+        }
+        for &(seg_start, seg_len, old_prot) in pages[..unlocked].iter().rev() {
+            if old_prot != PAGE_READWRITE {
+                let mut ignored = 0u32;
+                if protect(seg_start as *mut c_void, seg_len, old_prot, &mut ignored) == 0 {
+                    rollback_ok = false;
+                }
+            }
+        }
+        return Err(if rollback_ok {
+            SlotWriteError::RolledBack
+        } else {
+            SlotWriteError::IncompleteRollback
+        });
+    }
+    Ok(())
+}
+
+/// Idempotently installs compute vtable hooks, rolling back only slots modified by this call on error.
+/// Caller must hold `VTABLE_LOCK`. Returns `Ok(true)` when hooks were newly installed, `Ok(false)` when already in place.
+/// Once an incomplete rollback marks `corrupt`, subsequent attempts refuse to succeed or report a clean rollback.
+unsafe fn install_vtable_hooks_with(
+    table: *mut usize,
+    original: &OnceLock<[usize; 3]>,
+    corrupt: &AtomicBool,
+    mine: [usize; 3],
+    mut protect: impl FnMut(*mut c_void, usize, u32, *mut u32) -> i32,
+) -> Result<bool, VtableHookError> {
+    if corrupt.load(Acquire) {
+        return Err(VtableHookError::Corrupt);
+    }
+    let current = SLOTS.map(|s| unsafe { *table.add(s) });
+    if current == mine {
+        return Ok(false);
+    }
+    let _ = original.get_or_init(|| current);
+    let mut modified: Vec<(*mut usize, usize)> = Vec::new();
+    for (idx, (s, new)) in SLOTS.into_iter().zip(mine).enumerate() {
+        if current[idx] == new {
+            continue;
+        }
+        let slot = unsafe { table.add(s) };
+        if let Err(slot_err) = unsafe { write_vtable_slot_with(slot, new, &mut protect) } {
+            let mut rollback_failures = usize::from(slot_err == SlotWriteError::IncompleteRollback);
+            for (prev_slot, prev_val) in modified.into_iter().rev() {
+                if unsafe { write_vtable_slot_with(prev_slot, prev_val, &mut protect) }.is_err() {
+                    rollback_failures += 1;
+                }
+            }
+            return Err(if rollback_failures == 0 {
+                VtableHookError::RolledBack { slot: s }
+            } else {
+                corrupt.store(true, Release);
+                VtableHookError::IncompleteRollback { slot: s, failures: rollback_failures }
+            });
+        }
+        modified.push((slot, current[idx]));
+    }
+    Ok(!modified.is_empty())
+}
+
+fn log_stderr(args: std::fmt::Arguments<'_>) {
+    let _ = std::io::Write::write_fmt(&mut std::io::stderr(), args);
+}
+
 /// Stands in for the game's D3D12XboxCreateDevice: creates the device, then takes over its compute pipeline methods.
 pub unsafe extern "system" fn create_device(adapter: usize, params: usize, iid: usize, out: *mut *const *const usize) -> i32 {
-    let real: CreateDevice = unsafe { std::mem::transmute(*((GAME.load(Relaxed) + CREATE_DEVICE_IAT) as *const usize)) };
+    const E_FAIL: i32 = -2147467259i32; // 0x80004005
+    let game = GAME.load(Acquire);
+    if game == 0 {
+        log_stderr(format_args!("uw: lighting past 4096 px: game base unset in create_device\n"));
+        return E_FAIL;
+    }
+    let real: CreateDevice = unsafe { std::mem::transmute(*((game + CREATE_DEVICE_IAT) as *const usize)) };
     let hr = unsafe { real(adapter, params, iid, out) };
     if hr >= 0 && !out.is_null() && !unsafe { *out }.is_null() {
         // object -> vtable
         let table = unsafe { **out } as *mut usize;
         let mine = [compute as *const () as usize, compute_x as *const () as usize, stream as *const () as usize];
-        ORIGINAL.get_or_init(|| SLOTS.map(|s| unsafe { *table.add(s) }));
-        for (s, new) in SLOTS.into_iter().zip(mine) {
-            let mut old = 0u32;
-            unsafe {
-                let slot = table.add(s);
-                VirtualProtect(slot as *mut c_void, 8, 0x04, &mut old);
-                *slot = new;
-                VirtualProtect(slot as *mut c_void, 8, old, &mut old);
+        let _guard = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match unsafe {
+            install_vtable_hooks_with(table, &ORIGINAL, &VTABLE_CORRUPT, mine, |addr, len, new_prot, old_prot| {
+                VirtualProtect(addr, len, new_prot, old_prot)
+            })
+        } {
+            Ok(true) => log_stderr(format_args!("uw: lighting past 4096 px: watching the title's compute shaders\n")),
+            Ok(false) => {}
+            Err(VtableHookError::RolledBack { slot }) => {
+                log_stderr(format_args!(
+                    "uw: lighting past 4096 px: VirtualProtect failed on vtable slot {slot}; cleanly rolled back and skipped\n"
+                ));
+            }
+            Err(VtableHookError::IncompleteRollback { slot, failures }) => {
+                log_stderr(format_args!(
+                    "uw: lighting past 4096 px: VirtualProtect failed on vtable slot {slot} and rollback was incomplete ({failures} failure(s)); failing device creation\n"
+                ));
+                unsafe { *out = std::ptr::null() };
+                return E_FAIL;
+            }
+            Err(VtableHookError::Corrupt) => {
+                log_stderr(format_args!(
+                    "uw: lighting past 4096 px: vtable left corrupt by earlier incomplete rollback; failing device creation\n"
+                ));
+                unsafe { *out = std::ptr::null() };
+                return E_FAIL;
             }
         }
-        eprintln!("uw: lighting past 4096 px: watching the title's compute shaders");
     }
     hr
 }
@@ -432,5 +603,134 @@ mod tests {
         let want: Vec<u8> = patch_code(&reader()).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(back[16 + 0x80..], want[..]);
         assert_eq!(widen(&new[..20]), None, "cut short: left alone");
+    }
+
+    #[test]
+    fn vtable_install_is_idempotent_and_rolls_back_only_current_call_modifications() {
+        let len = SLOTS.into_iter().max().unwrap() + 1;
+        let mut vtable = vec![0usize; len];
+        vtable[SLOTS[0]] = 0x1001;
+        vtable[SLOTS[1]] = 0x1002;
+        vtable[SLOTS[2]] = 0x1003;
+        let mine = [0x2001, 0x2002, 0x2003];
+        let orig = OnceLock::new();
+        let corrupt = AtomicBool::new(false);
+
+        let installed = unsafe {
+            install_vtable_hooks_with(vtable.as_mut_ptr(), &orig, &corrupt, mine, |_, _, _, old| {
+                *old = 0x02;
+                1
+            })
+        };
+        assert_eq!(installed, Ok(true));
+        assert!(!corrupt.load(Acquire));
+        assert_eq!(orig.get(), Some(&[0x1001, 0x1002, 0x1003]));
+        assert_eq!(SLOTS.map(|s| vtable[s]), mine);
+
+        // Second call on an already-hooked vtable is a no-op with zero VirtualProtect calls.
+        let mut calls = 0usize;
+        let second = unsafe {
+            install_vtable_hooks_with(vtable.as_mut_ptr(), &orig, &corrupt, mine, |_, _, _, _| {
+                calls += 1;
+                0
+            })
+        };
+        assert_eq!(second, Ok(false));
+        assert_eq!(calls, 0);
+        assert_eq!(SLOTS.map(|s| vtable[s]), mine);
+
+        // Partial vtable (slot 0 already hooked, slots 1 & 2 not yet): failure on slot 2
+        // rolls back slot 1 only, preserving slot 0's prior hook.
+        let mut partial = vec![0usize; len];
+        partial[SLOTS[0]] = mine[0];
+        partial[SLOTS[1]] = 0x3002;
+        partial[SLOTS[2]] = 0x3003;
+        let mut pcalls = 0usize;
+        let err = unsafe {
+            install_vtable_hooks_with(partial.as_mut_ptr(), &orig, &corrupt, mine, |_, _, _, old| {
+                pcalls += 1;
+                if pcalls == 3 {
+                    return 0; // slot 1 unlock+restore = calls 1..=2; fail slot 2 unlock
+                }
+                *old = 0x02;
+                1
+            })
+        };
+        assert_eq!(err, Err(VtableHookError::RolledBack { slot: SLOTS[2] }));
+        assert!(!corrupt.load(Acquire));
+        assert_eq!(partial[SLOTS[0]], mine[0], "prior hook must not be undone");
+        assert_eq!(partial[SLOTS[1]], 0x3002, "slot modified by this call must roll back");
+        assert_eq!(partial[SLOTS[2]], 0x3003);
+
+        // Restore failure with clean self-rollback reports RolledBack.
+        let mut vt2 = vec![0usize; len];
+        vt2[SLOTS[0]] = 0x4001;
+        vt2[SLOTS[1]] = 0x4002;
+        vt2[SLOTS[2]] = 0x4003;
+        let orig2 = OnceLock::new();
+        let corrupt2 = AtomicBool::new(false);
+        let mut rcalls = 0usize;
+        let err2 = unsafe {
+            install_vtable_hooks_with(vt2.as_mut_ptr(), &orig2, &corrupt2, mine, |_, _, _, old| {
+                rcalls += 1;
+                if rcalls == 2 {
+                    return 0; // fail restore of slot 0; self-rollback unlock+restore succeed
+                }
+                *old = 0x02;
+                1
+            })
+        };
+        assert_eq!(err2, Err(VtableHookError::RolledBack { slot: SLOTS[0] }));
+        assert!(!corrupt2.load(Acquire));
+        assert_eq!(vt2[SLOTS[0]], 0x4001);
+
+        // Failure on slot 1 + failure rolling back slot 0 reports IncompleteRollback and latches corrupt.
+        let mut vt3 = vec![0usize; len];
+        vt3[SLOTS[0]] = 0x5001;
+        vt3[SLOTS[1]] = 0x5002;
+        vt3[SLOTS[2]] = 0x5003;
+        let orig3 = OnceLock::new();
+        let corrupt3 = AtomicBool::new(false);
+        let mut icalls = 0usize;
+        let err3 = unsafe {
+            install_vtable_hooks_with(vt3.as_mut_ptr(), &orig3, &corrupt3, mine, |_, _, _, old| {
+                icalls += 1;
+                // slot 0 unlock+restore = calls 1..=2; fail slot 1 unlock (call 3) AND rollback unlock of slot 0 (call 4).
+                if icalls == 3 || icalls == 4 {
+                    return 0;
+                }
+                *old = 0x02;
+                1
+            })
+        };
+        assert_eq!(err3, Err(VtableHookError::IncompleteRollback { slot: SLOTS[1], failures: 1 }));
+        assert!(corrupt3.load(Acquire));
+        // Retrying after IncompleteRollback must refuse to pass or report RolledBack.
+        let retry = unsafe {
+            install_vtable_hooks_with(vt3.as_mut_ptr(), &orig3, &corrupt3, mine, |_, _, _, _| 0)
+        };
+        assert_eq!(retry, Err(VtableHookError::Corrupt));
+
+        // Restore failure whose self-rollback restore ALSO fails reports IncompleteRollback.
+        let mut vt4 = vec![0usize; len];
+        vt4[SLOTS[0]] = 0x6001;
+        vt4[SLOTS[1]] = 0x6002;
+        vt4[SLOTS[2]] = 0x6003;
+        let orig4 = OnceLock::new();
+        let corrupt4 = AtomicBool::new(false);
+        let mut r2calls = 0usize;
+        let err4 = unsafe {
+            install_vtable_hooks_with(vt4.as_mut_ptr(), &orig4, &corrupt4, mine, |_, _, _, old| {
+                r2calls += 1;
+                // call 1: unlock ok; call 2: restore fails; call 3: self-rollback unlock ok; call 4: self-rollback restore fails.
+                if r2calls == 2 || r2calls == 4 {
+                    return 0;
+                }
+                *old = 0x02;
+                1
+            })
+        };
+        assert_eq!(err4, Err(VtableHookError::IncompleteRollback { slot: SLOTS[0], failures: 1 }));
+        assert!(corrupt4.load(Acquire));
     }
 }

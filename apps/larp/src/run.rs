@@ -81,6 +81,12 @@ pub fn run(
     // physical memory: one run's memory map).
     drop(prepared);
     drop(original);
+    // Apply built-in VI-Ultrawide patches synchronously now that `larp_loader::load`
+    // has finished its `.text` rewrites (`tls::redirect`, `clzero`) and before any
+    // host hook or detour touches `.text` or settles `larp_ultrawide::GATE`.
+    if execute {
+        crate::mods::apply_ultrawide(image.base())?;
+    }
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
