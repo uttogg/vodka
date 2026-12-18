@@ -956,7 +956,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -965,7 +965,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
 /// probes so they never queue or trigger a pipeline wait before `prepare`.
-pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn peek_host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -977,12 +977,16 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+pub(crate) fn evict_cold_graphics() {
+    make::evict_cold_graphics();
 }
 
 /// Host pipelines queued and not made yet.

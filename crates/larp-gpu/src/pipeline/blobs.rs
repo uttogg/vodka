@@ -502,13 +502,16 @@ pub(crate) fn passed_over() -> bool {
 }
 
 /// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline always needs its host object and never uses the manifest.
+/// Compute pipelines only participate when warming (`LARP_PIPELINE_HOLD=drawn`
+/// for non-dispatched compute pipelines) so their on-disk blobs can be passed
+/// over without calling into the driver just to drop the PSO.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
-    if kind == "compute" {
+    let warming = WARMING.get().0;
+    if kind == "compute" && !warming {
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && on_disk(name) {
+    if warming && on_disk(name) {
         WARMING.set((true, true));
         return true;
     }

@@ -2472,12 +2472,14 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
 /// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
 /// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
+#[cfg(test)]
 const SLAB: u64 = crate::heaps::FIXED_TILE_HEAP;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+/// Runtime slab size for prebuilt RT structures: 2 MiB on 6 GB-class GPUs
+/// (`< 7 GiB` physical VRAM) and 4 MiB on 8 GB+ GPUs, matching `CardTilesFixed`.
+fn slab_size() -> u64 {
+    crate::heaps::fixed_tile_heap_size()
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -2539,7 +2541,7 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// over half a slab (`slab / 2`) bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64, title: bool) -> Option<Lease> {
         Self::take_with(size, title, |whole, own| {
             let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
@@ -2549,9 +2551,19 @@ impl Lease {
     }
 
     fn take_with(size: u64, title: bool, make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>) -> Option<Lease> {
+        Self::take_with_slab(size, title, slab_size(), make)
+    }
+
+    fn take_with_slab(
+        size: u64,
+        title: bool,
+        slab_bytes: u64,
+        make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>,
+    ) -> Option<Lease> {
+        let slab_own = slab_bytes / 2;
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if len > slab_own {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -2559,8 +2571,8 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let own = len > SLAB_OWN;
+                let whole = if len > slab_own { len } else { slab_bytes };
+                let own = len > slab_own;
                 let resource = make(whole, own)?;
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -8534,17 +8546,49 @@ mod prebuilt_tests {
     #[test]
     fn rt_memory_counts_leases_and_slabs() {
         with_slabs(|device| {
+            let slab = slab_size();
             let a = lease(device, 1, false);
             let b = lease(device, 511, true);
-            let own = lease(device, SLAB, false);
+            let own = lease(device, slab, false);
             let m = memory();
-            assert_eq!((m.slabs, m.leased, m.slab_count, m.own_slabs), (2 * SLAB, SLAB + 768, 2, 1));
+            assert_eq!((m.slabs, m.leased, m.slab_count, m.own_slabs), (2 * slab, slab + 768, 2, 1));
             assert_eq!(m.title_in_slabs, 512);
             drop((b, own));
             assert_eq!((memory().title_in_slabs, memory().leased), (0, 256));
             drop(a);
             let m = memory();
             assert_eq!((m.slabs, m.leased, m.slab_count, m.own_slabs), (0, 0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn small_card_rt_slabs_use_2_mib_and_own_above_1_mib() {
+        with_slabs(|device| {
+            let small = crate::heaps::FIXED_TILE_HEAP_SMALL;
+            let a = Arc::new(
+                Lease::take_with_slab(512, false, small, |bytes, _| warp_buffer_of(device, bytes)).unwrap(),
+            );
+            let own = Arc::new(
+                Lease::take_with_slab((small / 2) + 256, false, small, |bytes, _| warp_buffer_of(device, bytes))
+                    .unwrap(),
+            );
+            let m = memory();
+            assert_eq!((m.slabs, m.slab_count, m.own_slabs), (small + (small / 2) + 256, 2, 1));
+            drop((a, own));
+            assert_eq!(memory().slabs, 0);
+
+            // Verify 8 GB+ 4 MiB slab threshold alongside 6 GB 2 MiB slab threshold.
+            let large_a = Arc::new(
+                Lease::take_with_slab(512, false, SLAB, |bytes, _| warp_buffer_of(device, bytes)).unwrap(),
+            );
+            let large_own = Arc::new(
+                Lease::take_with_slab((SLAB / 2) + 256, false, SLAB, |bytes, _| warp_buffer_of(device, bytes))
+                    .unwrap(),
+            );
+            let m = memory();
+            assert_eq!((m.slabs, m.slab_count, m.own_slabs), (SLAB + (SLAB / 2) + 256, 2, 1));
+            drop((large_a, large_own));
+            assert_eq!(memory().slabs, 0);
         });
     }
 

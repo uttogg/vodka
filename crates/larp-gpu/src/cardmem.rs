@@ -839,6 +839,11 @@ pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
 }
 
+/// True when VRAM streaming pressure is active (`pressure_level() >= 1`).
+pub fn mip_pressure() -> bool {
+    PRESSURE_LEVEL.load(Relaxed) >= 1
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);

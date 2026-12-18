@@ -3808,8 +3808,13 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::peek_host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| {
+            p.stages
+                .iter()
+                .find(|s| std::ptr::eq(s.translated(), t))
+                .map(|s| s.shader.hash.to_string())
+        })
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Cache-line-padded per-thread counter shards so concurrent `larp-list-*`
@@ -5216,9 +5221,33 @@ fn trace_graphics_bind(
     measured
 }
 
+enum DirectPrep {
+    Ready(crate::pipeline::host::RectMode),
+    MaskedOut,
+    Failed,
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
+        self.pipeline = pipeline as usize;
+    }
+
+    /// Fast path for [`Self::reset`] when `self` was just swapped in from the
+    /// already-cleared `SPARE_STATES` pool (`list::take_payload`) or created
+    /// fresh via `State::default()` when the pool was empty.
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        debug_assert!(
+            self.dynamic.is_empty()
+                && self.held.is_empty()
+                && self.host_pipeline == 0
+                && self.part == 0
+                && !self.tables_gone
+                && !self.dirty_targets
+        );
+        // `State::default()` starts with `pending_replay = false`, whereas
+        // `State::clear()` sets it to `true` for deferred graphics replay.
+        self.pending_replay = true;
         self.pipeline = pipeline as usize;
     }
 
@@ -5637,7 +5666,7 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return false;
         };
-        self.masked_out_with(p)
+        self.masked_out_with(&p)
     }
 
     fn masked_out_with(&mut self, p: &HostPipeline) -> bool {
@@ -5655,15 +5684,15 @@ impl State {
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
     /// sample mask leaves out pixels of the quad, with their bits for its
-    /// pixel stage; `p` itself otherwise, and while the variant is being made
-    /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    /// pixel stage; `None` otherwise (keep `p`), including while the variant is
+    /// being made or when it cannot be (drawn whole, as without the mask).
+    fn quad_pipeline(&mut self, p: &HostPipeline) -> Option<std::sync::Arc<HostPipeline>> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
-            return p;
+            return None;
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -5678,12 +5707,12 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
-                v
+                Some(v)
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
-                p
+                None
             }
         }
     }
@@ -6235,8 +6264,8 @@ impl State {
     }
 
     /// Requests the bound pipeline once, before deciding which inputs a
-    /// direct draw or mesh dispatch needs. Its lifetime is the title pipeline's.
-    fn direct_pipeline<'p>(pipeline: This, mesh: bool) -> Option<&'p HostPipeline> {
+    /// direct draw or mesh dispatch needs.
+    fn direct_pipeline(pipeline: This, mesh: bool) -> Option<std::sync::Arc<HostPipeline>> {
         if crate::pipeline::is_skipped(pipeline) {
             return None;
         }
@@ -6256,16 +6285,28 @@ impl State {
 
     /// Brings the host list up to date for a non-indexed draw or mesh dispatch,
     /// returning the resolved pipeline's rectangle mode to avoid a second lookup.
-    fn prepare_for(&mut self, list: &HostList, mesh: bool) -> Option<crate::pipeline::host::RectMode> {
-        let p = Self::direct_pipeline(self.pipeline as This, mesh)?;
-        self.prepare_with(
+    fn prepare_for(&mut self, list: &HostList, mesh: bool) -> DirectPrep {
+        let Some(p) = Self::direct_pipeline(self.pipeline as This, mesh) else {
+            return DirectPrep::Failed;
+        };
+        // The initial `masked_out()` peek may have missed a lazy or evicted base
+        // pipeline just materialized by `direct_pipeline`. Suppress fully masked
+        // draws (preserving `masked_out_with`'s first-stage store exception)
+        // instead of falling back to whole draws while a cold quad variant builds.
+        if self.quad_mask.is_some() && self.masked_out_with(&p) {
+            return DirectPrep::MaskedOut;
+        }
+        if self.prepare_with(
             list,
-            p,
+            &p,
             false,
             #[cfg(feature = "diagnostics")]
             PrepPath::Direct,
-        )
-        .then_some(p.rects)
+        ) {
+            DirectPrep::Ready(p.rects)
+        } else {
+            DirectPrep::Failed
+        }
     }
 
     /// Binds a pipeline the caller has already resolved and checked for the
@@ -6281,7 +6322,8 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        let quad = self.quad_pipeline(p);
+        let p = quad.as_deref().unwrap_or(p);
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
@@ -7870,15 +7912,15 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(&p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -7941,7 +7983,7 @@ impl State {
         let p = crate::pipeline::peek_host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -8725,7 +8767,11 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, true).is_some();
+        let ran = match self.prepare_for(list, true) {
+            DirectPrep::Ready(_) => true,
+            DirectPrep::MaskedOut => return,
+            DirectPrep::Failed => false,
+        };
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -11943,7 +11989,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let prepared = self.prepare_for(list, false);
+        let prepared = match self.prepare_for(list, false) {
+            DirectPrep::Ready(rects) => Some(rects),
+            DirectPrep::MaskedOut => return,
+            DirectPrep::Failed => None,
+        };
         let ready = prepared.is_some();
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
@@ -12126,7 +12176,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let draw = resolve_indexed(self.topology, || {
-            Self::direct_pipeline(self.pipeline as This, false).map(|p| (p, p.rects))
+            Self::direct_pipeline(self.pipeline as This, false).map(|p| {
+                let rects = p.rects;
+                (p, rects)
+            })
         });
         let prepared = match draw {
             IndexedDraw::Unavailable => None,
@@ -12140,11 +12193,11 @@ impl State {
             // just made by direct_pipeline. Do not draw the whole rectangle
             // if the mask suppresses it and the quad variant is still cold.
             IndexedDraw::Ready { pipeline, .. }
-                if self.quad_mask.is_some() && self.masked_out_with(pipeline) => return,
+                if self.quad_mask.is_some() && self.masked_out_with(&pipeline) => return,
             IndexedDraw::Ready { pipeline, expand_rects } => self
                 .prepare_with(
                     list,
-                    pipeline,
+                    &pipeline,
                     !expand_rects,
                     #[cfg(feature = "diagnostics")]
                     PrepPath::Direct,
@@ -12244,6 +12297,11 @@ impl State {
             }
             return false;
         };
+        // Re-check quad mask once the base pipeline is resolved, matching
+        // `draw_indexed`, when the initial peek missed a lazy or evicted PSO.
+        if kind != DISPATCH && self.quad_mask.is_some() && self.masked_out_with(&p) {
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed either by a zero-GS vertex replacement
@@ -12297,7 +12355,7 @@ impl State {
         };
         // Keep the refresh, bounds checks, capture and dispatch on the same record.
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
-            self.water_arguments(p, &records, args.span())
+            self.water_arguments(&p, &records, args.span())
         } else {
             None
         };
@@ -12399,7 +12457,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(p.as_ref()));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -12434,12 +12492,12 @@ impl State {
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
-                p,
+                &p,
                 exec_kind == INDEXED,
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -12452,7 +12510,7 @@ impl State {
             return false;
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(&p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
@@ -15753,6 +15811,36 @@ mod promoted_stage_cache_tests {
         assert_eq!(lookup(&mut state, 1), Some((set, 0)));
         assert_eq!(state.promoted_stage_cache.entry(set, 0).args[0].value, 41);
         assert_eq!(lookup(&mut state, 3), Some((set, 1)));
+    }
+
+    #[test]
+    fn reset_clean_matches_reset_on_fresh_default_and_cleared_states() {
+        let fake_pso = 0x1234_5678usize as This;
+
+        // Pool-empty fallback path: `spare_state()` returns `State::default()`
+        // where `pending_replay` starts `false`. Both `reset` and `reset_clean`
+        // must leave `pending_replay == true` immediately after reset.
+        let mut via_reset = State::default();
+        let mut via_clean = State::default();
+        assert!(!via_reset.pending_replay);
+        assert!(!via_clean.pending_replay);
+        via_reset.reset(fake_pso);
+        via_clean.reset_clean(fake_pso);
+        assert!(via_reset.pending_replay);
+        assert_eq!(via_clean.pending_replay, via_reset.pending_replay);
+        assert_eq!(via_clean.pipeline, via_reset.pipeline);
+        assert_eq!(via_clean.part, via_reset.part);
+        assert_eq!(via_clean.tables_gone, via_reset.tables_gone);
+        assert_eq!(via_clean.dirty_targets, via_reset.dirty_targets);
+
+        // Recycled-pool path: `clear()` followed by `reset_clean()`.
+        let mut recycled = State::default();
+        recycled.set_quad_mask(0x55);
+        recycled.clear();
+        recycled.reset_clean(fake_pso);
+        assert!(recycled.pending_replay);
+        assert_eq!(recycled.pipeline, fake_pso as usize);
+        assert!(recycled.quad_mask.is_none());
     }
 
     #[test]

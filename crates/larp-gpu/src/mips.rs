@@ -2878,6 +2878,27 @@ const COMPACT_CALM_TEXTURES: usize = 12;
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
+/// Adaptive occupancy ceilings on 6 GB-class budgets (`< 6.5 GiB`) when VRAM is
+/// above target or at/over the hard DXGI budget: allows 32 MiB texture heaps
+/// sitting at 55–75% occupancy (e.g. 5+ blocks of stranded free space indoors)
+/// to coalesce into fuller peers instead of remaining invisible to the 50% cap.
+const SPARSE_MILLI_SMALL_OVER_TARGET: u64 = 680;
+const SPARSE_MILLI_SMALL_AT_BUDGET: u64 = 750;
+
+fn sparse_milli_for(figures: Option<crate::cardmem::Figures>) -> u64 {
+    match figures {
+        Some(f) if crate::cardmem::is_small_budget(f.budget) => {
+            if f.used >= f.budget {
+                SPARSE_MILLI_SMALL_AT_BUDGET
+            } else if f.used > f.target() {
+                SPARSE_MILLI_SMALL_OVER_TARGET
+            } else {
+                SPARSE_MILLI
+            }
+        }
+        _ => SPARSE_MILLI,
+    }
+}
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
@@ -2983,7 +3004,8 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
     let card_over = compaction_pressure(figures, always)?;
-    let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    let sparse_milli = sparse_milli_for(figures.map(|(f, _)| f));
+    let (ids, free) = crate::texheap::sparse(sparse_milli, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;
     }
@@ -5115,6 +5137,33 @@ mod kept_limit_tests {
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
         assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+    }
+
+    #[test]
+    fn sparse_milli_adapts_under_pressure_on_six_gb_budgets_only() {
+        use super::{
+            SPARSE_MILLI, SPARSE_MILLI_SMALL_AT_BUDGET, SPARSE_MILLI_SMALL_OVER_TARGET, sparse_milli_for,
+        };
+        let small_budget = 4893 << 20;
+        let small = Figures { budget: small_budget, system: small_budget, used: 0 };
+        assert_eq!(sparse_milli_for(None), SPARSE_MILLI);
+        assert_eq!(sparse_milli_for(Some(Figures { used: small.target(), ..small })), SPARSE_MILLI);
+        assert_eq!(
+            sparse_milli_for(Some(Figures { used: small.target() + 1, ..small })),
+            SPARSE_MILLI_SMALL_OVER_TARGET
+        );
+        assert_eq!(
+            sparse_milli_for(Some(Figures { used: small.budget, ..small })),
+            SPARSE_MILLI_SMALL_AT_BUDGET
+        );
+        assert_eq!(
+            sparse_milli_for(Some(Figures { used: small.budget + (256 << 20), ..small })),
+            SPARSE_MILLI_SMALL_AT_BUDGET
+        );
+        // 8 GB+ budgets keep the default 500 permille cutoff at every pressure level.
+        let large_budget = 7168 << 20;
+        let large = Figures { budget: large_budget, system: large_budget, used: large_budget + (256 << 20) };
+        assert_eq!(sparse_milli_for(Some(large)), SPARSE_MILLI);
     }
 
     #[test]

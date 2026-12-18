@@ -958,6 +958,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::pipeline::evict_cold_graphics();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::allocators::trim_idle();
@@ -1523,6 +1524,25 @@ pub(crate) fn retire<T: 'static>(object: T) {
         }
         drop(object);
     }
+}
+
+/// Like [`retire`], but when `LARP_SWEEP=0` and no submission is in flight
+/// (so `object` is already GPU-idle), hands destruction to the low-priority
+/// off-submit COM dropper (`drop_off_submit`) instead of running synchronous
+/// driver teardown while holding the submission lock.
+pub(crate) fn retire_off_submit<T: Send + 'static>(object: T) {
+    let Some(object) = sweepfree::capture(object) else { return };
+    let started = started();
+    if started > finished() {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if started > finished() {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, Retired(Box::new(object))));
+            return;
+        }
+    }
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    drop_off_submit(object, 0);
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -3445,6 +3465,10 @@ pub(crate) struct HostList {
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     close_state: Mutex<closing::State>,
+    /// True once `clear()` has run (or the list was created closed) and no
+    /// recording or repeat-mark has touched it since, so `HostList::reset` on
+    /// a recycled idle list can skip the redundant `clear()` pass.
+    clean: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -10088,6 +10112,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 close_state: Mutex::new(if open { closing::State::Open } else { closing::State::Closed }),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -14607,8 +14632,10 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if !self.clean.load(Ordering::Acquire) {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -14659,6 +14686,7 @@ impl HostList {
         if side == LEASE_LIST {
             *self.close_state() = closing::State::Open;
         }
+        self.clean.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -14752,6 +14780,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(&mut scratch.chunks);
         }
+        self.clean.store(true, Ordering::Release);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -15394,6 +15423,7 @@ impl HostList {
 
     /// A submission takes this host list for a title list holding `repeat`.
     pub(crate) fn mark(&self, repeat: Repeat) {
+        self.clean.store(false, Ordering::Relaxed);
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
     }
